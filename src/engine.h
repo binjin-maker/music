@@ -1,0 +1,112 @@
+#pragma once
+#include <stdint.h>
+
+#define SR 44100
+#define MAXCH 24
+#define MAXPAT 32
+#define MAXNOTES 256
+#define NMIX 9
+#define PLTRACKS 16
+#define MAXCLIPS 512
+#define TPS 4
+#define TPB 64
+#define MAXVOICES 64
+#define PROJ_MAGIC 0x504C5345u
+#define PROJ_VERSION 1
+
+enum { IT_SYNTH, IT_KICK, IT_SNARE, IT_HAT, IT_OHAT, IT_CLAP, IT_TOM, IT_808, IT_COUNT };
+enum { W_SAW, W_SQUARE, W_TRI, W_SINE, W_NOISE, W_COUNT };
+
+typedef struct { uint16_t start, len; uint8_t key, vel; } Note;
+
+typedef struct {
+    char name[24];
+    int type;
+    float vol, pan;
+    int mix;
+    int mute;
+    int wave;
+    int oct;
+    float detune;
+    int unison;
+    float sub;
+    float a, d, s, r;
+    float cutoff, reso, envamt, fdecay;
+    float tune, decay, tone;
+    int color;
+    float spare[8];
+} Channel;
+
+typedef struct {
+    char name[24];
+    int bars;
+    int count[MAXCH];
+    Note notes[MAXCH][MAXNOTES];
+} Pattern;
+
+typedef struct { int16_t track, pat, bar, pad; } Clip;
+
+typedef struct {
+    char name[16];
+    float vol, pan, lp, delay, reverb;
+    int mute, solo;
+} Insert;
+
+typedef struct {
+    uint32_t magic, version;
+    float bpm, swing, revsize, spare0;
+    int nch, npat, nclips, metronome;
+    Channel ch[MAXCH];
+    Pattern pat[MAXPAT];
+    Clip clips[MAXCLIPS];
+    Insert mix[NMIX];
+    char trackname[PLTRACKS][16];
+    int trackmute[PLTRACKS];
+} Project;
+
+typedef struct {
+    int active, ch, key, released;
+    float freq, vel, env, ph[4], ic1, ic2, hp, lp2, ic1b, ic2b;
+    int64_t age, len;
+    int stage;
+    uint32_t seed;
+    int order;
+} Voice;
+
+typedef struct {
+    Project *p;
+    int playing, songmode, curpat;
+    double tick;
+    Voice v[MAXVOICES];
+    int vorder;
+    float *dl[NMIX], *dr[NMIX];
+    int dpos, dlen;
+    float lpL[NMIX], lpR[NMIX];
+    float comb[8][1700]; int combLen[8], combPos[8]; float combF[8];
+    float ap[4][700]; int apLen[4], apPos[4];
+    float peakL[NMIX], peakR[NMIX];
+    float metroEnv, metroF; double metroPh;
+    uint32_t rng;
+} Engine;
+
+typedef struct { const char *name; int type; } PresetInfo;
+extern const PresetInfo PRESETS[];
+extern const int NPRESETS;
+
+void project_default(Project *p);
+void project_empty(Project *p);
+void project_sanitize(Project *p);
+void chan_preset(Channel *c, int preset);
+int pattern_new(Project *p);
+int channel_add(Project *p, int preset);
+void channel_delete(Project *p, int idx);
+int song_len_ticks(const Project *p);
+
+Engine *engine_create(Project *p);
+void engine_free(Engine *e);
+void engine_render(Engine *e, float *out, int frames);
+void engine_noteon(Engine *e, int ch, int key, int vel, int64_t lenSamples);
+void engine_noteoff(Engine *e, int ch, int key);
+void engine_allstop(Engine *e);
+double engine_loop_len(Engine *e);
+float *engine_bounce(Project *p, int songmode, int curpat, int *frames);

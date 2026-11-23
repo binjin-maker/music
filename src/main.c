@@ -1,0 +1,1660 @@
+#define WIN32_LEAN_AND_MEAN
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#include <windows.h>
+#include <windowsx.h>
+#include <mmsystem.h>
+#include <wininet.h>
+#include <commdlg.h>
+#include <shlobj.h>
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include "engine.h"
+#include "build.h"
+
+#define REPO "binjin-maker/music"
+#define BRANCH "main"
+#define POLL_MS 20000
+
+// ---------- theme ----------
+#define C_BG RGB(20, 23, 29)
+#define C_PANEL RGB(30, 34, 42)
+#define C_PANEL2 RGB(38, 43, 53)
+#define C_PANEL3 RGB(48, 54, 66)
+#define C_LINE RGB(58, 65, 79)
+#define C_TEXT RGB(222, 228, 238)
+#define C_DIM RGB(128, 138, 155)
+#define C_ACC RGB(56, 189, 248)
+#define C_ACCD RGB(18, 86, 120)
+#define C_HOT RGB(244, 114, 182)
+#define C_OK RGB(110, 231, 140)
+#define C_WARN RGB(250, 204, 21)
+#define C_WHITE RGB(255, 255, 255)
+
+static COLORREF CC(int hex) { return RGB((hex >> 16) & 255, (hex >> 8) & 255, hex & 255); }
+static COLORREF mixc(COLORREF a, COLORREF b, float t) {
+    return RGB((int)(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t),
+               (int)(GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t),
+               (int)(GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t));
+}
+static const int PATCOL[] = {0x38BDF8, 0xF472B6, 0xA78BFA, 0x4ADE80, 0xFACC15, 0xFB923C, 0x2DD4BF, 0xF87171,
+                             0x818CF8, 0xA3E635, 0x60A5FA, 0xE879F9};
+static COLORREF patColor(int i) { return CC(PATCOL[i % 12]); }
+
+// ---------- globals ----------
+static HWND hwnd;
+static HDC dc;
+static HBITMAP bmp, oldbmp;
+static int W = 1440, H = 880;
+static HFONT fSmall, fNorm, fBold, fBig, fMono, fLogo;
+static HPEN penThick;
+static volatile int running = 1;
+static CRITICAL_SECTION cs;
+
+static Project P;
+static Project *EP;
+static Engine *eng;
+static int view = 0, curpat = 0, selch = 0, songmode = 0;
+static int playing = 0;
+static double uiTick = 0;
+static float peaks[NMIX][2];
+static int cmdPlay = 0;
+static double cmdSeek = -1;
+static int audioFail = 0;
+
+typedef struct { int on, ch, key, vel, hold; } PrevEv;
+static PrevEv pq[64];
+static int npq = 0;
+
+static wchar_t curFile[MAX_PATH] = L"";
+static int dirty = 0, userEdited = 0, autosaveDirty = 0;
+static wchar_t dataDir[MAX_PATH], sessionPath[MAX_PATH], sessionPathTxt[MAX_PATH];
+static wchar_t exePath[MAX_PATH], newPath[MAX_PATH], oldPath[MAX_PATH];
+static DWORD startTime;
+static char status[200];
+static char toast[160];
+static DWORD toastTime;
+
+// updater
+static volatile int updState = 0; // 0 checking 1 latest 2 downloading 3 ready 4 offline
+static volatile int updLatest = 0;
+static int noFinalSave = 0;
+
+// ---------- input ----------
+typedef struct {
+    int mx, my, l, lp, lr, r, rp, rr, dbl;
+    float wheel;
+    int key[256], kp[256];
+    char typed[64];
+    int ntyped;
+} Input;
+static Input in;
+static int active = 0;
+static int dragY0;
+static float dragV0;
+static int gestureUndo = 0;
+static int consumed = 0;
+
+static char *editBuf = NULL;
+static int editCap = 0, editId = 0;
+
+static int hit(int x, int y, int w, int h) { return in.mx >= x && in.mx < x + w && in.my >= y && in.my < y + h; }
+static int ctrl(void) { return GetKeyState(VK_CONTROL) < 0; }
+static int shift(void) { return GetKeyState(VK_SHIFT) < 0; }
+
+static void setToast(const char *s) { snprintf(toast, sizeof(toast), "%s", s); toastTime = GetTickCount(); }
+
+// ---------- undo ----------
+#define NUNDO 40
+static Project *ustack[NUNDO], *rstack[NUNDO];
+static int uTop = 0, uCount = 0, rCount = 0;
+
+static void push_undo(void) {
+    if (!ustack[uTop]) ustack[uTop] = malloc(sizeof(Project));
+    memcpy(ustack[uTop], &P, sizeof(Project));
+    uTop = (uTop + 1) % NUNDO;
+    if (uCount < NUNDO) uCount++;
+    rCount = 0;
+    dirty = 1; userEdited = 1; autosaveDirty = 1;
+}
+static void begin_edit(void) { if (!gestureUndo) { push_undo(); gestureUndo = 1; } }
+static void do_undo(void) {
+    if (!uCount) { setToast("Nothing to undo"); return; }
+    if (!rstack[rCount]) rstack[rCount] = malloc(sizeof(Project));
+    memcpy(rstack[rCount++], &P, sizeof(Project));
+    uTop = (uTop - 1 + NUNDO) % NUNDO; uCount--;
+    memcpy(&P, ustack[uTop], sizeof(Project));
+    dirty = 1; autosaveDirty = 1;
+    setToast("Undo");
+}
+static void do_redo(void) {
+    if (!rCount) { setToast("Nothing to redo"); return; }
+    if (!ustack[uTop]) ustack[uTop] = malloc(sizeof(Project));
+    memcpy(ustack[uTop], &P, sizeof(Project));
+    uTop = (uTop + 1) % NUNDO; if (uCount < NUNDO) uCount++;
+    memcpy(&P, rstack[--rCount], sizeof(Project));
+    dirty = 1; autosaveDirty = 1;
+    setToast("Redo");
+}
+
+// ---------- drawing ----------
+static void fill(int x, int y, int w, int h, COLORREF c) {
+    if (w <= 0 || h <= 0) return;
+    RECT r = {x, y, x + w, y + h};
+    SetDCBrushColor(dc, c);
+    FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+}
+static void rrect(int x, int y, int w, int h, int rad, COLORREF f, COLORREF b) {
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCBrushColor(dc, f); SetDCPenColor(dc, b);
+    RoundRect(dc, x, y, x + w, y + h, rad, rad);
+}
+static void circle(int cx, int cy, int r, COLORREF f, COLORREF b) {
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCBrushColor(dc, f); SetDCPenColor(dc, b);
+    Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+}
+static void line(int x1, int y1, int x2, int y2, COLORREF c) {
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCPenColor(dc, c);
+    MoveToEx(dc, x1, y1, NULL); LineTo(dc, x2, y2);
+}
+static void tri(int x1, int y1, int x2, int y2, int x3, int y3, COLORREF c) {
+    POINT pt[3] = {{x1, y1}, {x2, y2}, {x3, y3}};
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCBrushColor(dc, c); SetDCPenColor(dc, c);
+    Polygon(dc, pt, 3);
+}
+static void text(int x, int y, const char *s, COLORREF c, HFONT f) {
+    SelectObject(dc, f); SetTextColor(dc, c); SetBkMode(dc, TRANSPARENT);
+    TextOutA(dc, x, y, s, (int)strlen(s));
+}
+static int textw(const char *s, HFONT f) {
+    SIZE sz; SelectObject(dc, f);
+    GetTextExtentPoint32A(dc, s, (int)strlen(s), &sz);
+    return sz.cx;
+}
+static void textc(int x, int y, int w, int h, const char *s, COLORREF c, HFONT f) {
+    RECT r = {x, y, x + w, y + h};
+    SelectObject(dc, f); SetTextColor(dc, c); SetBkMode(dc, TRANSPARENT);
+    DrawTextA(dc, s, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+static void textl(int x, int y, int w, int h, const char *s, COLORREF c, HFONT f) {
+    RECT r = {x, y, x + w, y + h};
+    SelectObject(dc, f); SetTextColor(dc, c); SetBkMode(dc, TRANSPARENT);
+    DrawTextA(dc, s, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+static void clip(int x, int y, int w, int h) {
+    SelectClipRgn(dc, NULL);
+    IntersectClipRect(dc, x, y, x + w, y + h);
+}
+static void unclip(void) { SelectClipRgn(dc, NULL); }
+
+static void hint(int x, int y, int w, int h, const char *s) {
+    if (hit(x, y, w, h)) snprintf(status, sizeof(status), "%s", s);
+}
+
+// ---------- widgets ----------
+static int button(int x, int y, int w, int h, const char *lbl, int on) {
+    int hv = hit(x, y, w, h);
+    COLORREF f = on ? C_ACCD : hv ? C_PANEL3 : C_PANEL2;
+    rrect(x, y, w, h, 8, f, on ? C_ACC : (hv ? mixc(C_LINE, C_ACC, 0.4f) : C_LINE));
+    textc(x, y, w, h, lbl, on ? C_WHITE : C_TEXT, fNorm);
+    if (hv && in.lp && !consumed) { consumed = 1; return 1; }
+    return 0;
+}
+
+static int knob(int id, int cx, int cy, int r, float *v, float mn, float mx, float def, const char *label, const char *tip) {
+    int hv = hit(cx - r - 2, cy - r - 2, 2 * r + 4, 2 * r + 4);
+    int changed = 0;
+    if (hv && in.lp && !consumed) { consumed = 1; active = id; dragY0 = in.my; dragV0 = *v; begin_edit(); }
+    if (hv && in.rp && !consumed) { consumed = 1; begin_edit(); *v = def; changed = 1; }
+    if (hv && in.wheel != 0 && active == 0) { begin_edit(); *v += in.wheel * (mx - mn) * 0.03f; changed = 1; gestureUndo = 0; }
+    if (active == id && in.l) {
+        float sens = shift() ? 600.0f : 160.0f;
+        *v = dragV0 + (dragY0 - in.my) / sens * (mx - mn);
+        changed = 1;
+    }
+    if (*v < mn) *v = mn;
+    if (*v > mx) *v = mx;
+    float t = (*v - mn) / (mx - mn);
+    circle(cx, cy, r, hv || active == id ? C_PANEL3 : C_PANEL2, C_LINE);
+    float a0 = 0.75f * 3.14159f + 0.0f, span = 1.5f * 3.14159f;
+    POINT pts[40];
+    int npts = 0;
+    int segs = (int)(t * 32) + 1;
+    for (int i = 0; i <= segs && npts < 40; i++) {
+        float a = a0 + span * t * i / segs;
+        pts[npts++] = (POINT){(LONG)(cx + cosf(a) * (r - 2)), (LONG)(cy + sinf(a) * (r - 2))};
+    }
+    SelectObject(dc, penThick);
+    if (t > 0.005f) Polyline(dc, pts, npts);
+    float a = a0 + span * t;
+    line(cx, cy, (int)(cx + cosf(a) * (r - 4)), (int)(cy + sinf(a) * (r - 4)), C_WHITE);
+    if (label) textc(cx - 34, cy + r + 1, 68, 14, label, C_DIM, fSmall);
+    if (hv || active == id) {
+        char b[96];
+        snprintf(b, sizeof(b), "%s: %.2f   (drag up/down, shift = fine, right-click = reset)", tip ? tip : (label ? label : ""), *v);
+        snprintf(status, sizeof(status), "%s", b);
+    }
+    return changed;
+}
+
+static int vfader(int id, int x, int y, int w, int h, float *v, float mx, float def) {
+    int hv = hit(x - 4, y - 6, w + 8, h + 12);
+    if (hv && in.lp && !consumed) { consumed = 1; active = id; dragY0 = in.my; dragV0 = *v; begin_edit(); }
+    if (hv && in.rp && !consumed) { consumed = 1; begin_edit(); *v = def; }
+    if (hv && in.wheel != 0 && active == 0) { begin_edit(); *v += in.wheel * 0.02f; gestureUndo = 0; }
+    if (active == id && in.l) *v = dragV0 + (dragY0 - in.my) / (float)h * mx * (shift() ? 0.25f : 1.0f);
+    if (*v < 0) *v = 0;
+    if (*v > mx) *v = mx;
+    rrect(x + w / 2 - 3, y, 6, h, 4, RGB(14, 16, 20), C_LINE);
+    int ky = y + h - (int)(*v / mx * h);
+    float unity = 1.0f / mx;
+    line(x, y + h - (int)(unity * h), x + w, y + h - (int)(unity * h), C_DIM);
+    rrect(x, ky - 8, w, 16, 6, hv || active == id ? C_TEXT : RGB(190, 198, 210), C_LINE);
+    line(x + 3, ky, x + w - 3, ky, C_BG);
+    if (hv || active == id) {
+        float db = *v > 0.0001f ? 20.0f * log10f(*v) : -99;
+        snprintf(status, sizeof(status), "Volume %.1f dB   (drag, right-click = reset)", db);
+    }
+    return 0;
+}
+
+static void textfield(int id, int x, int y, int w, int h, char *buf, int cap, HFONT f, COLORREF col) {
+    int hv = hit(x, y, w, h);
+    int editing = editId == id && editBuf == buf;
+    if (hv && in.lp && !consumed && !editing) {
+        consumed = 1;
+        begin_edit();
+        editBuf = buf; editCap = cap; editId = id; editing = 1;
+    }
+    rrect(x, y, w, h, 6, editing ? RGB(12, 14, 18) : (hv ? C_PANEL3 : C_PANEL2), editing ? C_ACC : C_LINE);
+    textl(x + 7, y, w - 12, h, buf, col, f);
+    if (editing && (GetTickCount() / 500) % 2) {
+        int tw = textw(buf, f);
+        if (tw > w - 14) tw = w - 14;
+        fill(x + 8 + tw, y + 5, 2, h - 10, C_ACC);
+    }
+    if (hv && !editing) snprintf(status, sizeof(status), "Click to rename");
+}
+
+static void meter(int x, int y, int w, int h, float pk) {
+    fill(x, y, w, h, RGB(10, 12, 15));
+    float db = pk > 0.00001f ? 20.0f * log10f(pk) : -96;
+    float t = (db + 48.0f) / 51.0f;
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    int mh = (int)(t * h);
+    for (int i = 0; i < mh; i += 3) {
+        float u = (float)i / h;
+        COLORREF c = u > 0.92f ? RGB(248, 80, 80) : u > 0.75f ? C_WARN : C_OK;
+        fill(x, y + h - i - 2, w, 2, c);
+    }
+}
+
+static void playIcon(int x, int y, int w, int h, int isPlaying) {
+    int cx = x + w / 2, cy = y + h / 2;
+    if (isPlaying) { fill(cx - 7, cy - 7, 5, 14, C_OK); fill(cx + 2, cy - 7, 5, 14, C_OK); }
+    else tri(cx - 6, cy - 8, cx - 6, cy + 8, cx + 8, cy, C_OK);
+}
+
+// ---------- pattern helpers ----------
+static int note_add(Pattern *pt, int c, int start, int len, int key, int vel) {
+    if (pt->count[c] >= MAXNOTES) { setToast("Note limit reached for this channel"); return -1; }
+    Note *n = &pt->notes[c][pt->count[c]];
+    n->start = start; n->len = len < 1 ? 1 : len; n->key = key; n->vel = vel;
+    return pt->count[c]++;
+}
+static void note_del(Pattern *pt, int c, int i) {
+    pt->notes[c][i] = pt->notes[c][--pt->count[c]];
+}
+static int step_on(Pattern *pt, int c, int s) {
+    for (int i = 0; i < pt->count[c]; i++) if (pt->notes[c][i].start == s * TPS) return 1;
+    return 0;
+}
+static void step_set(Pattern *pt, int c, int s, int on) {
+    int has = step_on(pt, c, s);
+    if (on && !has) note_add(pt, c, s * TPS, TPS, 60, 100);
+    if (!on && has) for (int i = pt->count[c] - 1; i >= 0; i--) if (pt->notes[c][i].start == s * TPS) note_del(pt, c, i);
+}
+static int is_complex(Pattern *pt, int c) {
+    for (int i = 0; i < pt->count[c]; i++) {
+        Note *n = &pt->notes[c][i];
+        if (n->key != 60 || n->start % TPS || n->len != TPS) return 1;
+    }
+    return 0;
+}
+static void draw_mini(Pattern *pt, int ch, int x, int y, int w, int h, COLORREF col) {
+    int lo = 127, hi = 0;
+    for (int c = 0; c < P.nch; c++) {
+        if (ch >= 0 && c != ch) continue;
+        for (int i = 0; i < pt->count[c]; i++) { int k = pt->notes[c][i].key; if (k < lo) lo = k; if (k > hi) hi = k; }
+    }
+    if (lo > hi) return;
+    if (hi - lo < 8) { int m = (hi + lo) / 2; lo = m - 4; hi = m + 4; }
+    double plen = pt->bars * TPB;
+    for (int c = 0; c < P.nch; c++) {
+        if (ch >= 0 && c != ch) continue;
+        for (int i = 0; i < pt->count[c]; i++) {
+            Note *n = &pt->notes[c][i];
+            int nx = x + (int)(n->start / plen * w);
+            int nw = (int)(n->len / plen * w); if (nw < 2) nw = 2;
+            if (nx + nw > x + w) nw = x + w - nx;
+            int ny = y + h - 3 - (n->key - lo) * (h - 6) / (hi - lo);
+            fill(nx, ny - 1, nw, 2, col);
+        }
+    }
+}
+
+static void preview(int ch, int key, int vel) { if (npq < 64) pq[npq++] = (PrevEv){1, ch, key, vel, 0}; }
+static void preview_hold(int ch, int key, int vel) { if (npq < 64) pq[npq++] = (PrevEv){1, ch, key, vel, 1}; }
+static void preview_off(int ch, int key) { if (npq < 64) pq[npq++] = (PrevEv){0, ch, key, 0, 0}; }
+
+static void new_project(void) {
+    push_undo();
+    project_empty(&P);
+    channel_add(&P, 0); channel_add(&P, 2); channel_add(&P, 3); channel_add(&P, 1);
+    curpat = 0; selch = 0; curFile[0] = 0; songmode = 0; cmdPlay = 2;
+    setToast("New project");
+}
+
+// ---------- file io ----------
+static int save_to(const wchar_t *path, Project *p) {
+    FILE *f = _wfopen(path, L"wb");
+    if (!f) return 0;
+    p->magic = PROJ_MAGIC; p->version = PROJ_VERSION;
+    size_t n = fwrite(p, sizeof(Project), 1, f);
+    fclose(f);
+    return n == 1;
+}
+static int load_from(const wchar_t *path, Project *p) {
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return 0;
+    static Project tmp;
+    size_t n = fread(&tmp, sizeof(Project), 1, f);
+    fclose(f);
+    if (n != 1 || tmp.magic != PROJ_MAGIC) return 0;
+    project_sanitize(&tmp);
+    memcpy(p, &tmp, sizeof(Project));
+    return 1;
+}
+static void autosave(void) {
+    save_to(sessionPath, &P);
+    FILE *f = _wfopen(sessionPathTxt, L"wb");
+    if (f) { fwrite(curFile, sizeof(wchar_t), wcslen(curFile), f); fclose(f); }
+    autosaveDirty = 0;
+}
+static int file_dialog(int save, wchar_t *out, const wchar_t *filter, const wchar_t *ext) {
+    OPENFILENAMEW of = {0};
+    of.lStructSize = sizeof(of);
+    of.hwndOwner = hwnd;
+    of.lpstrFilter = filter;
+    of.lpstrFile = out;
+    of.nMaxFile = MAX_PATH;
+    of.lpstrDefExt = ext;
+    of.Flags = OFN_EXPLORER | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+    memset(&in, 0, sizeof(in));
+    return save ? GetSaveFileNameW(&of) : GetOpenFileNameW(&of);
+}
+static void do_save(int as) {
+    wchar_t path[MAX_PATH];
+    if (as || !curFile[0]) {
+        wcscpy(path, curFile[0] ? curFile : L"My Song.pulse");
+        if (!file_dialog(1, path, L"Pulse Project (*.pulse)\0*.pulse\0All Files\0*.*\0", L"pulse")) return;
+        wcscpy(curFile, path);
+    }
+    if (save_to(curFile, &P)) { dirty = 0; setToast("Saved"); }
+    else setToast("Save failed!");
+}
+static void do_open(void) {
+    wchar_t path[MAX_PATH] = L"";
+    if (!file_dialog(0, path, L"Pulse Project (*.pulse)\0*.pulse\0All Files\0*.*\0", L"pulse")) return;
+    static Project tmp;
+    if (load_from(path, &tmp)) {
+        push_undo();
+        memcpy(&P, &tmp, sizeof(Project));
+        wcscpy(curFile, path);
+        dirty = 0; curpat = 0; selch = 0; cmdPlay = 2;
+        setToast("Project loaded");
+    } else setToast("Couldn't open that file");
+}
+static void do_export(void) {
+    wchar_t path[MAX_PATH] = L"Pulse export.wav";
+    if (!file_dialog(1, path, L"WAV Audio (*.wav)\0*.wav\0", L"wav")) return;
+    int sm = songmode && song_len_ticks(&P) > 0;
+    static Project copy;
+    memcpy(&copy, &P, sizeof(Project));
+    int frames;
+    SetCursor(LoadCursor(NULL, IDC_WAIT));
+    float *buf = engine_bounce(&copy, sm, curpat, &frames);
+    FILE *f = _wfopen(path, L"wb");
+    if (!f) { free(buf); setToast("Export failed"); return; }
+    int last = frames;
+    while (last > SR && fabsf(buf[(last - 1) * 2]) < 0.0001f && fabsf(buf[(last - 1) * 2 + 1]) < 0.0001f) last--;
+    frames = last;
+    int dataBytes = frames * 4;
+    unsigned char h[44] = "RIFF....WAVEfmt ";
+    *(int *)(h + 4) = 36 + dataBytes;
+    *(int *)(h + 16) = 16; *(short *)(h + 20) = 1; *(short *)(h + 22) = 2;
+    *(int *)(h + 24) = SR; *(int *)(h + 28) = SR * 4; *(short *)(h + 32) = 4; *(short *)(h + 34) = 16;
+    memcpy(h + 36, "data", 4); *(int *)(h + 40) = dataBytes;
+    fwrite(h, 1, 44, f);
+    short *pcm = malloc(frames * 4);
+    for (int i = 0; i < frames * 2; i++) {
+        float v = buf[i]; if (v > 1) v = 1; if (v < -1) v = -1;
+        pcm[i] = (short)(v * 32767);
+    }
+    fwrite(pcm, 4, frames, f);
+    fclose(f); free(pcm); free(buf);
+    char msg[96]; snprintf(msg, sizeof(msg), "Exported %s (%.1fs)", sm ? "song" : "pattern", frames / (double)SR);
+    setToast(msg);
+}
+
+// ---------- updater ----------
+static int http_get(const char *host, const char *path, const char *hdrs, char **out, int *outLen, int *status, char *etag, int etagCap) {
+    *out = NULL; *outLen = 0; *status = 0;
+    HINTERNET hi = InternetOpenA("Pulse-Updater", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+    if (!hi) return 0;
+    DWORD to = 10000;
+    InternetSetOptionA(hi, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
+    InternetSetOptionA(hi, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
+    HINTERNET hc = InternetConnectA(hi, host, INTERNET_DEFAULT_HTTPS_PORT, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (!hc) { InternetCloseHandle(hi); return 0; }
+    DWORD flags = INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_PRAGMA_NOCACHE |
+                  INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI | INTERNET_FLAG_KEEP_CONNECTION;
+    HINTERNET hr = HttpOpenRequestA(hc, "GET", path, NULL, NULL, NULL, flags, 0);
+    int ok = 0;
+    if (hr && HttpSendRequestA(hr, hdrs, hdrs ? (DWORD)-1 : 0, NULL, 0)) {
+        DWORD st = 0, sl = sizeof(st);
+        HttpQueryInfoA(hr, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &st, &sl, NULL);
+        *status = (int)st;
+        if (etag) {
+            DWORD el = etagCap - 1;
+            if (!HttpQueryInfoA(hr, HTTP_QUERY_ETAG, etag, &el, NULL)) el = 0;
+            etag[el] = 0;
+        }
+        int cap = 65536, len = 0;
+        char *buf = malloc(cap);
+        DWORD got;
+        while (InternetReadFile(hr, buf + len, cap - len - 1, &got) && got > 0) {
+            len += got;
+            if (cap - len < 32768) { cap *= 2; buf = realloc(buf, cap); }
+        }
+        buf[len] = 0;
+        *out = buf; *outLen = len;
+        ok = 1;
+    }
+    if (hr) InternetCloseHandle(hr);
+    InternetCloseHandle(hc);
+    InternetCloseHandle(hi);
+    return ok;
+}
+
+static int try_build_at(const char *ref) {
+    char path[256], *buf; int len, st;
+    snprintf(path, sizeof(path), "/%s/%s/release/build.txt", REPO, ref);
+    if (!http_get("raw.githubusercontent.com", path, "User-Agent: Pulse-Updater\r\n", &buf, &len, &st, NULL, 0)) return -1;
+    int b = st == 200 ? atoi(buf) : -1;
+    free(buf);
+    return b;
+}
+
+static int download_build(const char *ref) {
+    char path[256], *buf; int len, st;
+    updState = 2;
+    snprintf(path, sizeof(path), "/%s/%s/release/Pulse.ex_", REPO, ref);
+    if (!http_get("raw.githubusercontent.com", path, "User-Agent: Pulse-Updater\r\n", &buf, &len, &st, NULL, 0)) { updState = 4; return 0; }
+    int ok = 0;
+    if (st == 200 && len > 50000 && buf[0] == 'M' && buf[1] == 'Z') {
+        FILE *f = _wfopen(newPath, L"wb");
+        if (f) { ok = fwrite(buf, 1, len, f) == (size_t)len; fclose(f); }
+    }
+    free(buf);
+    updState = ok ? 3 : 4;
+    return ok;
+}
+
+static DWORD WINAPI upd_thread(LPVOID arg) {
+    (void)arg;
+    char etag[160] = "";
+    while (running) {
+        char hdrs[400], *buf; int len, st;
+        snprintf(hdrs, sizeof(hdrs), "Accept: application/vnd.github.sha\r\nUser-Agent: Pulse-Updater\r\n%s%s%s",
+                 etag[0] ? "If-None-Match: " : "", etag, etag[0] ? "\r\n" : "");
+        char newTag[160] = "";
+        if (http_get("api.github.com", "/repos/" REPO "/commits/" BRANCH, hdrs, &buf, &len, &st, newTag, sizeof(newTag))) {
+            if (st == 200 && len >= 40) {
+                char sha[41]; memcpy(sha, buf, 40); sha[40] = 0;
+                if (newTag[0]) strcpy(etag, newTag);
+                int b = try_build_at(sha);
+                if (b > 0) updLatest = b;
+                if (b > BUILD_ID) { if (download_build(sha)) { free(buf); return 0; } }
+                else if (b > 0) updState = 1;
+            } else if (st == 304) {
+                if (updState == 0 || updState == 4) updState = 1;
+            } else {
+                int b = try_build_at(BRANCH);
+                if (b > 0) updLatest = b;
+                if (b > BUILD_ID) { if (download_build(BRANCH)) { free(buf); return 0; } }
+                else if (b > 0) updState = 1;
+                else updState = 4;
+            }
+            free(buf);
+        } else updState = 4;
+        for (int i = 0; i < POLL_MS / 100 && running; i++) Sleep(100);
+    }
+    return 0;
+}
+
+static int swap_in_update(void) {
+    DeleteFileW(oldPath);
+    if (!MoveFileExW(exePath, oldPath, MOVEFILE_REPLACE_EXISTING)) return 0;
+    if (!MoveFileExW(newPath, exePath, MOVEFILE_REPLACE_EXISTING)) { MoveFileExW(oldPath, exePath, 0); return 0; }
+    return 1;
+}
+
+static void apply_update_and_restart(void) {
+    autosave();
+    if (!swap_in_update()) { setToast("Update failed to install - will retry next launch"); updState = 4; return; }
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi;
+    wchar_t cmd[MAX_PATH + 16];
+    swprintf(cmd, MAX_PATH + 16, L"\"%ls\"", exePath);
+    if (CreateProcessW(exePath, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
+    running = 0;
+    noFinalSave = 1;
+    updState = 5;
+}
+
+// ---------- audio ----------
+#define NBUF 4
+#define ABLK 384
+static HWAVEOUT hwo;
+static WAVEHDR whdr[NBUF];
+static short abuf[NBUF][ABLK * 2];
+static HANDLE audioThread;
+
+static void fill_buf(int i) {
+    static float tmp[ABLK * 2];
+    EnterCriticalSection(&cs);
+    engine_render(eng, tmp, ABLK);
+    LeaveCriticalSection(&cs);
+    for (int k = 0; k < ABLK * 2; k++) {
+        float v = tmp[k]; if (v > 1) v = 1; if (v < -1) v = -1;
+        abuf[i][k] = (short)(v * 32767);
+    }
+}
+
+static DWORD WINAPI audio_thread(LPVOID arg) {
+    (void)arg;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    WAVEFORMATEX wf = {WAVE_FORMAT_PCM, 2, SR, SR * 4, 4, 16, 0};
+    if (waveOutOpen(&hwo, WAVE_MAPPER, &wf, (DWORD_PTR)ev, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) { audioFail = 1; return 0; }
+    for (int i = 0; i < NBUF; i++) {
+        whdr[i].lpData = (LPSTR)abuf[i];
+        whdr[i].dwBufferLength = ABLK * 4;
+        waveOutPrepareHeader(hwo, &whdr[i], sizeof(WAVEHDR));
+        fill_buf(i);
+        waveOutWrite(hwo, &whdr[i], sizeof(WAVEHDR));
+    }
+    while (running) {
+        WaitForSingleObject(ev, 20);
+        for (int i = 0; i < NBUF; i++) {
+            if (whdr[i].dwFlags & WHDR_DONE) {
+                whdr[i].dwFlags &= ~WHDR_DONE;
+                fill_buf(i);
+                waveOutWrite(hwo, &whdr[i], sizeof(WAVEHDR));
+            }
+        }
+    }
+    waveOutReset(hwo);
+    for (int i = 0; i < NBUF; i++) waveOutUnprepareHeader(hwo, &whdr[i], sizeof(WAVEHDR));
+    waveOutClose(hwo);
+    return 0;
+}
+
+// ---------- QWERTY piano ----------
+static int kbOct = 0;
+static int heldKey[256];
+static int qwerty_note(int vk) {
+    static const char lo[] = "ZSXDCVGBHNJM";
+    static const char hi[] = "Q2W3ER5T6Y7UI9O0P";
+    for (int i = 0; lo[i]; i++) if (vk == lo[i]) return 48 + kbOct * 12 + i;
+    for (int i = 0; hi[i]; i++) if (vk == hi[i]) return 60 + kbOct * 12 + i;
+    return -1;
+}
+
+// ---------- views ----------
+static int rackScroll = 0;
+static int paintOn = 0;
+
+static const char *TYPE_NAMES[] = {"Synth", "Kick", "Snare", "Hat", "Open Hat", "Clap", "Tom", "808"};
+static const char *WAVE_NAMES[] = {"Saw", "Square", "Tri", "Sine", "Noise"};
+
+static void inst_panel(int X, int Y, int Wd, int Hd) {
+    rrect(X, Y, Wd, Hd, 10, C_PANEL, C_LINE);
+    if (P.nch == 0) { textc(X, Y, Wd, 40, "No channels", C_DIM, fNorm); return; }
+    Channel *c = &P.ch[selch];
+    fill(X + 1, Y + 1, Wd - 2, 4, CC(c->color));
+    text(X + 14, Y + 12, "INSTRUMENT", C_DIM, fSmall);
+    char tb[40]; snprintf(tb, sizeof(tb), "%s", TYPE_NAMES[c->type]);
+    text(X + Wd - 14 - textw(tb, fSmall), Y + 12, tb, CC(c->color), fSmall);
+    textfield(100 + selch, X + 12, Y + 30, Wd - 24, 28, c->name, 24, fBold, C_TEXT);
+
+    int y = Y + 68;
+    text(X + 14, y, "PRESETS", C_DIM, fSmall);
+    y += 18;
+    int bw = (Wd - 24 - 8) / 3;
+    for (int i = 0; i < NPRESETS; i++) {
+        int bx = X + 12 + (i % 3) * (bw + 4), by = y + (i / 3) * 26;
+        if (button(bx, by, bw, 22, PRESETS[i].name, 0)) {
+            begin_edit();
+            c->name[0] = 0;
+            chan_preset(c, i);
+            preview(selch, 60, 100);
+        }
+    }
+    y += ((NPRESETS + 2) / 3) * 26 + 8;
+    line(X + 12, y, X + Wd - 12, y, C_LINE);
+    y += 10;
+
+    if (c->type == IT_SYNTH) {
+        text(X + 14, y, "OSCILLATOR", C_DIM, fSmall);
+        y += 18;
+        int ww = (Wd - 24 - 16) / 5;
+        for (int i = 0; i < W_COUNT; i++)
+            if (button(X + 12 + i * (ww + 4), y, ww, 24, WAVE_NAMES[i], c->wave == i)) { begin_edit(); c->wave = i; preview(selch, 60, 100); }
+        y += 32;
+        text(X + 14, y + 5, "Octave", C_DIM, fNorm);
+        if (button(X + 70, y, 26, 24, "-", 0)) { begin_edit(); if (c->oct > -3) c->oct--; preview(selch, 60, 100); }
+        char ob[8]; snprintf(ob, sizeof(ob), "%+d", c->oct);
+        textc(X + 98, y, 30, 24, ob, C_TEXT, fBold);
+        if (button(X + 130, y, 26, 24, "+", 0)) { begin_edit(); if (c->oct < 3) c->oct++; preview(selch, 60, 100); }
+        text(X + 172, y + 5, "Voices", C_DIM, fNorm);
+        for (int u = 1; u <= 3; u++) {
+            char ub[4]; snprintf(ub, sizeof(ub), "%d", u);
+            if (button(X + 222 + (u - 1) * 30, y, 26, 24, ub, c->unison == u)) { begin_edit(); c->unison = u; }
+        }
+        y += 34;
+        int kx = X + 36, sp = (Wd - 48) / 6;
+        knob(2001, kx, y + 18, 16, &c->detune, 0, 1, 0.1f, "Detune", "Unison detune");
+        knob(2002, kx + sp, y + 18, 16, &c->sub, 0, 1, 0, "Sub", "Sub oscillator (one octave down)");
+        knob(2003, kx + sp * 2, y + 18, 16, &c->cutoff, 0, 1, 0.75f, "Cutoff", "Filter cutoff");
+        knob(2004, kx + sp * 3, y + 18, 16, &c->reso, 0, 0.98f, 0.2f, "Reso", "Filter resonance");
+        knob(2005, kx + sp * 4, y + 18, 16, &c->envamt, 0, 1, 0.3f, "Env", "Filter envelope amount");
+        knob(2006, kx + sp * 5, y + 18, 16, &c->fdecay, 0.01f, 2, 0.3f, "F.Dec", "Filter envelope decay");
+        y += 58;
+        text(X + 14, y, "ENVELOPE", C_DIM, fSmall);
+        y += 16;
+        knob(2007, kx, y + 18, 16, &c->a, 0.001f, 2, 0.002f, "Attack", "Attack (s)");
+        knob(2008, kx + sp, y + 18, 16, &c->d, 0.01f, 2, 0.3f, "Decay", "Decay (s)");
+        knob(2009, kx + sp * 2, y + 18, 16, &c->s, 0, 1, 0.7f, "Sustain", "Sustain level");
+        knob(2010, kx + sp * 3, y + 18, 16, &c->r, 0.005f, 3, 0.15f, "Release", "Release (s)");
+        y += 58;
+    } else {
+        text(X + 14, y, "DRUM", C_DIM, fSmall);
+        y += 18;
+        int kx = X + 40, sp = 70;
+        knob(2011, kx, y + 18, 18, &c->tune, 0, 1, 0.5f, "Tune", "Pitch");
+        knob(2012, kx + sp, y + 18, 18, &c->decay, 0, 1, 0.5f, "Decay", "Decay length");
+        knob(2013, kx + sp * 2, y + 18, 18, &c->tone, 0, 1, 0.5f, "Tone", "Tone / punch / noise");
+        if (button(X + Wd - 90, y + 6, 76, 26, "Audition", 0)) preview(selch, 60, 110);
+        y += 62;
+    }
+    line(X + 12, y, X + Wd - 12, y, C_LINE);
+    y += 10;
+    text(X + 14, y, "CHANNEL", C_DIM, fSmall);
+    y += 16;
+    knob(2020, X + 36, y + 18, 16, &c->vol, 0, 1.25f, 0.8f, "Volume", "Channel volume");
+    knob(2021, X + 96, y + 18, 16, &c->pan, -1, 1, 0, "Pan", "Channel pan");
+    text(X + 140, y + 10, "Mixer", C_DIM, fNorm);
+    if (button(X + 186, y + 6, 26, 24, "-", 0)) { begin_edit(); if (c->mix > 0) c->mix--; }
+    char mb[16]; if (c->mix == 0) strcpy(mb, "M"); else snprintf(mb, sizeof(mb), "%d", c->mix);
+    textc(X + 212, y + 6, 32, 24, mb, C_ACC, fBold);
+    if (button(X + 244, y + 6, 26, 24, "+", 0)) { begin_edit(); if (c->mix < NMIX - 1) c->mix++; }
+    hint(X + 140, y + 6, 130, 24, "Which mixer insert this channel goes to (M = straight to master)");
+    y += 58;
+    int b3 = (Wd - 24 - 8) / 3;
+    if (button(X + 12, y, b3, 26, "Piano Roll", 0)) view = 1;
+    if (button(X + 16 + b3, y, b3, 26, "Clone", 0)) {
+        if (P.nch < MAXCH) {
+            begin_edit();
+            int n = P.nch++;
+            P.ch[n] = *c;
+            snprintf(P.ch[n].name, 24, "%.19s 2", c->name);
+            P.ch[n].color = c->color ^ 0x204060;
+            for (int k = 0; k < MAXPAT; k++) {
+                P.pat[k].count[n] = P.pat[k].count[selch];
+                memcpy(P.pat[k].notes[n], P.pat[k].notes[selch], sizeof(P.pat[k].notes[n]));
+            }
+            selch = n;
+        }
+    }
+    if (button(X + 20 + b3 * 2, y, b3, 26, "Delete", 0)) {
+        begin_edit();
+        channel_delete(&P, selch);
+        if (selch >= P.nch) selch = P.nch - 1;
+        if (selch < 0) selch = 0;
+        return;
+    }
+    y += 36;
+    char kb[96]; snprintf(kb, sizeof(kb), "Play: Z-M and Q-P keys   Octave [ ]: %+d", kbOct);
+    text(X + 14, y, kb, C_DIM, fSmall);
+}
+
+static void view_rack(int X, int Y, int Wd, int Hd) {
+    Pattern *pt = &P.pat[curpat];
+    int panelW = 340;
+    int gw = Wd - panelW - 10;
+    rrect(X, Y, gw, Hd, 10, C_PANEL, C_LINE);
+    text(X + 14, Y + 10, "CHANNEL RACK", C_DIM, fSmall);
+    char pn[64]; snprintf(pn, sizeof(pn), "%s", pt->name);
+    text(X + 120, Y + 7, pn, patColor(curpat), fBold);
+    int bx = X + gw - 360;
+    text(bx, Y + 9, "Length", C_DIM, fNorm);
+    static const int barsOpt[] = {1, 2, 4, 8};
+    for (int i = 0; i < 4; i++) {
+        char b[8]; snprintf(b, sizeof(b), "%d", barsOpt[i]);
+        if (button(bx + 50 + i * 30, Y + 5, 26, 24, b, pt->bars == barsOpt[i])) { begin_edit(); pt->bars = barsOpt[i]; }
+    }
+    hint(bx, Y + 5, 170, 24, "Pattern length in bars");
+    if (button(X + gw - 180, Y + 5, 80, 24, "Clone pat", 0)) {
+        int n = pattern_new(&P);
+        if (n >= 0) { begin_edit(); P.pat[n] = *pt; snprintf(P.pat[n].name, 24, "%.18s copy", pt->name); curpat = n; pt = &P.pat[n]; }
+    }
+    if (button(X + gw - 94, Y + 5, 80, 24, "Clear", 0)) { begin_edit(); for (int c = 0; c < MAXCH; c++) pt->count[c] = 0; }
+
+    int top = Y + 38, avail = Hd - 42;
+    int rowH = 30, gap = 4;
+    int steps = pt->bars * 16;
+    int sx = X + 268, sw = gw - 268 - 14;
+    float cw = (float)sw / steps; if (cw > 34) cw = 34;
+    int content = P.nch * (rowH + gap) + 120;
+    if (hit(X, top, gw, avail) && in.wheel != 0 && !ctrl()) rackScroll -= (int)(in.wheel * 40);
+    if (rackScroll > content - avail) rackScroll = content - avail;
+    if (rackScroll < 0) rackScroll = 0;
+    clip(X + 1, top, gw - 2, avail);
+    int playStep = -1;
+    if (playing && !songmode) playStep = (int)(uiTick / TPS);
+    for (int c = 0; c < P.nch; c++) {
+        Channel *ch = &P.ch[c];
+        int y = top + c * (rowH + gap) - rackScroll;
+        if (y + rowH < top || y > top + avail) continue;
+        int x = X + 12;
+        int mhv = hit(x, y + 8, 14, 14);
+        circle(x + 7, y + 15, 6, ch->mute ? RGB(60, 64, 72) : C_OK, mhv ? C_TEXT : C_LINE);
+        if (mhv && in.lp && !consumed) { consumed = 1; begin_edit(); ch->mute = !ch->mute; }
+        hint(x, y + 8, 14, 14, "Mute channel");
+        x += 22;
+        knob(1000 + c * 10 + 1, x + 12, y + 15, 11, &ch->vol, 0, 1.25f, 0.8f, NULL, "Volume");
+        knob(1000 + c * 10 + 2, x + 40, y + 15, 11, &ch->pan, -1, 1, 0, NULL, "Pan");
+        x += 58;
+        int nhv = hit(x, y, 140, rowH);
+        int sel = c == selch;
+        rrect(x, y, 140, rowH, 8, sel ? C_PANEL3 : (nhv ? C_PANEL3 : C_PANEL2), sel ? CC(ch->color) : C_LINE);
+        fill(x + 4, y + 6, 4, rowH - 12, CC(ch->color));
+        textl(x + 14, y, 100, rowH, ch->name, sel ? C_WHITE : C_TEXT, fNorm);
+        char mb[8]; if (ch->mix) snprintf(mb, sizeof(mb), "%d", ch->mix); else strcpy(mb, "M");
+        textc(x + 112, y, 24, rowH, mb, C_DIM, fSmall);
+        if (nhv && in.lp && !consumed) {
+            consumed = 1; selch = c;
+            if (in.dbl) view = 1;
+            else preview(c, 60, 100);
+        }
+        hint(x, y, 140, rowH, "Click: select + audition   Double-click: open piano roll");
+        if (is_complex(pt, c)) {
+            int ww = (int)(cw * steps);
+            int hv = hit(sx, y, ww, rowH);
+            rrect(sx, y, ww, rowH, 6, hv ? C_PANEL3 : RGB(26, 30, 37), mixc(CC(ch->color), C_BG, 0.5f));
+            draw_mini(pt, c, sx + 4, y + 2, ww - 8, rowH - 4, CC(ch->color));
+            if (hv && in.lp && !consumed) { consumed = 1; selch = c; view = 1; }
+            hint(sx, y, ww, rowH, "Piano roll pattern - click to edit");
+        } else {
+            for (int s = 0; s < steps; s++) {
+                int cx = sx + (int)(s * cw), cww = (int)((s + 1) * cw) - (int)(s * cw) - 3;
+                int on = step_on(pt, c, s);
+                int hv = hit(cx, y, cww + 3, rowH);
+                COLORREF off = ((s / 4) % 2) ? RGB(44, 50, 62) : RGB(56, 63, 78);
+                COLORREF col = on ? CC(ch->color) : (hv ? mixc(off, C_TEXT, 0.15f) : off);
+                rrect(cx, y + 2, cww, rowH - 4, 5, col, s == playStep ? C_WHITE : mixc(col, C_BG, 0.3f));
+                if (hv && !consumed) {
+                    if (in.lp) { consumed = 1; begin_edit(); paintOn = !on; active = 50; step_set(pt, c, s, paintOn); if (paintOn) preview(c, 60, 100); }
+                    else if (active == 50 && in.l && on != paintOn) { step_set(pt, c, s, paintOn); }
+                    if (in.rp) { begin_edit(); active = 51; }
+                    if (active == 51 && in.r) step_set(pt, c, s, 0);
+                }
+            }
+            hint(sx, y, (int)(cw * steps), rowH, "Left: toggle steps (drag to paint)   Right: erase");
+        }
+    }
+    int y = top + P.nch * (rowH + gap) - rackScroll + 8;
+    text(X + 14, y + 5, "+ Add", C_DIM, fNorm);
+    int ax = X + 70;
+    for (int i = 0; i < NPRESETS; i++) {
+        int w = textw(PRESETS[i].name, fNorm) + 18;
+        if (ax + w > X + gw - 12) { ax = X + 70; y += 30; }
+        if (button(ax, y, w, 26, PRESETS[i].name, 0)) {
+            begin_edit();
+            int n = channel_add(&P, i);
+            if (n >= 0) { selch = n; preview(n, 60, 100); }
+            else setToast("Channel limit reached");
+        }
+        ax += w + 6;
+    }
+    unclip();
+    inst_panel(X + gw + 10, Y, panelW, Hd);
+}
+
+// piano roll
+static float prZoom = 26;
+static int prTop = 84;
+static int prScrollX = 0;
+static int snapT = TPS;
+static int lastLen = TPS;
+static int prNote = -1, prMode = 0, prPrevKey = -1, prKeyPrev = -1;
+static double prGrab = 0;
+
+static const char *NOTE_NAMES[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+static int is_black(int k) { int n = k % 12; return n == 1 || n == 3 || n == 6 || n == 8 || n == 10; }
+
+static void view_piano(int X, int Y, int Wd, int Hd) {
+    rrect(X, Y, Wd, Hd, 10, C_PANEL, C_LINE);
+    if (P.nch == 0) { textc(X, Y, Wd, Hd, "Add a channel in the Channel Rack first", C_DIM, fNorm); return; }
+    Channel *ch = &P.ch[selch];
+    Pattern *pt = &P.pat[curpat];
+    int plen = pt->bars * TPB;
+    text(X + 14, Y + 10, "PIANO ROLL", C_DIM, fSmall);
+    if (button(X + 100, Y + 5, 26, 24, "<", 0)) selch = (selch + P.nch - 1) % P.nch;
+    rrect(X + 130, Y + 5, 160, 24, 6, C_PANEL2, CC(ch->color));
+    textc(X + 130, Y + 5, 160, 24, ch->name, CC(ch->color), fBold);
+    if (button(X + 294, Y + 5, 26, 24, ">", 0)) selch = (selch + 1) % P.nch;
+    int x = X + 340;
+    text(x, Y + 9, "Snap", C_DIM, fNorm);
+    static const int snaps[] = {1, 2, 4, 16};
+    static const char *snapN[] = {"1/4", "1/2", "Step", "Beat"};
+    for (int i = 0; i < 4; i++) if (button(x + 40 + i * 48, Y + 5, 44, 24, snapN[i], snapT == snaps[i])) snapT = snaps[i];
+    x += 40 + 4 * 48 + 16;
+    if (button(x, Y + 5, 60, 24, "Oct -", 0)) { begin_edit(); for (int i = 0; i < pt->count[selch]; i++) if (pt->notes[selch][i].key >= 12) pt->notes[selch][i].key -= 12; }
+    if (button(x + 64, Y + 5, 60, 24, "Oct +", 0)) { begin_edit(); for (int i = 0; i < pt->count[selch]; i++) if (pt->notes[selch][i].key <= 115) pt->notes[selch][i].key += 12; }
+    if (button(x + 128, Y + 5, 76, 24, "Quantize", 0)) {
+        begin_edit();
+        for (int i = 0; i < pt->count[selch]; i++) { Note *n = &pt->notes[selch][i]; n->start = (uint16_t)(((n->start + snapT / 2) / snapT) * snapT); if (n->start >= plen) n->start = plen - snapT; }
+    }
+    if (button(x + 208, Y + 5, 60, 24, "Clear", 0)) { begin_edit(); pt->count[selch] = 0; }
+    x += 290;
+    text(x, Y + 9, "Bars", C_DIM, fNorm);
+    static const int barsOpt[] = {1, 2, 4, 8};
+    for (int i = 0; i < 4; i++) {
+        char b[8]; snprintf(b, sizeof(b), "%d", barsOpt[i]);
+        if (button(x + 38 + i * 30, Y + 5, 26, 24, b, pt->bars == barsOpt[i])) { begin_edit(); pt->bars = barsOpt[i]; plen = pt->bars * TPB; }
+    }
+
+    int keyW = 64, rulerH = 20, velH = 90;
+    int gx = X + keyW + 2, gy = Y + 36 + rulerH, gw = Wd - keyW - 6, gh = Hd - 36 - rulerH - velH - 10;
+    int keyH = 14;
+    int rows = gh / keyH + 1;
+    float ppt = prZoom / TPS;
+    if (hit(X, gy, Wd, gh) && in.wheel != 0) {
+        if (ctrl()) {
+            float old = prZoom;
+            prZoom *= in.wheel > 0 ? 1.15f : 1 / 1.15f;
+            if (prZoom < 6) prZoom = 6;
+            if (prZoom > 90) prZoom = 90;
+            double t = (in.mx - gx + prScrollX) / (old / TPS);
+            prScrollX = (int)(t * prZoom / TPS - (in.mx - gx));
+        } else if (shift()) prScrollX -= (int)(in.wheel * 60);
+        else prTop += (int)(in.wheel * 3);
+    }
+    ppt = prZoom / TPS;
+    int maxScroll = (int)(plen * ppt) - gw + 40; if (maxScroll < 0) maxScroll = 0;
+    if (prScrollX > maxScroll) prScrollX = maxScroll;
+    if (prScrollX < 0) prScrollX = 0;
+    if (prTop > 127) prTop = 127;
+    if (prTop < rows) prTop = rows;
+
+    clip(gx, gy, gw, gh);
+    for (int r = 0; r < rows; r++) {
+        int k = prTop - r;
+        int y = gy + r * keyH;
+        fill(gx, y, gw, keyH, is_black(k) ? RGB(28, 32, 39) : RGB(36, 41, 50));
+        if (k % 12 == 0) line(gx, y + keyH - 1, gx + gw, y + keyH - 1, C_LINE);
+    }
+    for (int t = 0; t <= plen; t += TPS) {
+        int lx = gx + (int)(t * ppt) - prScrollX;
+        if (lx < gx - 1 || lx > gx + gw) continue;
+        COLORREF lc = t % TPB == 0 ? RGB(90, 100, 120) : t % 16 == 0 ? RGB(60, 68, 82) : RGB(44, 50, 60);
+        if (t % 16 != 0 && prZoom < 12) continue;
+        line(lx, gy, lx, gy + gh, lc);
+    }
+    int endx = gx + (int)(plen * ppt) - prScrollX;
+    if (endx < gx + gw) fill(endx, gy, gx + gw - endx, gh, RGB(16, 18, 22));
+    for (int i = 0; i < pt->count[selch]; i++) {
+        Note *n = &pt->notes[selch][i];
+        int nx = gx + (int)(n->start * ppt) - prScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
+        int ny = gy + (prTop - n->key) * keyH;
+        COLORREF col = mixc(CC(ch->color), C_BG, 0.35f - n->vel / 127.0f * 0.35f);
+        rrect(nx, ny, nw, keyH, 4, col, i == prNote && prMode ? C_WHITE : mixc(col, C_BG, 0.5f));
+        if (nw > 30) {
+            char nb[8]; snprintf(nb, sizeof(nb), "%s%d", NOTE_NAMES[n->key % 12], n->key / 12);
+            text(nx + 4, ny, nb, RGB(15, 18, 22), fSmall);
+        }
+    }
+    if (playing && !songmode) {
+        int px = gx + (int)(uiTick * ppt) - prScrollX;
+        line(px, gy, px, gy + gh, C_WARN);
+    }
+    unclip();
+
+    // ruler
+    fill(gx, gy - rulerH, gw, rulerH, C_PANEL2);
+    clip(gx, gy - rulerH, gw, rulerH);
+    for (int b = 0; b < pt->bars; b++) {
+        int lx = gx + (int)(b * TPB * ppt) - prScrollX;
+        char bb[8]; snprintf(bb, sizeof(bb), "%d", b + 1);
+        line(lx, gy - rulerH, lx, gy, C_DIM);
+        text(lx + 4, gy - rulerH + 2, bb, C_TEXT, fSmall);
+    }
+    if (playing && !songmode) { int px = gx + (int)(uiTick * ppt) - prScrollX; tri(px - 5, gy - 8, px + 5, gy - 8, px, gy, C_WARN); }
+    unclip();
+
+    // keyboard
+    clip(X + 2, gy, keyW, gh);
+    for (int r = 0; r < rows; r++) {
+        int k = prTop - r;
+        int y = gy + r * keyH;
+        int hv = hit(X + 2, y, keyW, keyH);
+        COLORREF kc = is_black(k) ? RGB(30, 32, 36) : RGB(225, 228, 234);
+        if (k == prKeyPrev) kc = CC(ch->color);
+        else if (hv) kc = is_black(k) ? RGB(60, 64, 72) : RGB(200, 205, 215);
+        fill(X + 4, y, keyW - 4, keyH - 1, kc);
+        if (k % 12 == 0) {
+            char nb[8]; snprintf(nb, sizeof(nb), "C%d", k / 12);
+            text(X + keyW - 26, y, nb, RGB(60, 64, 72), fSmall);
+        }
+        if (hv && in.lp && !consumed) { consumed = 1; prKeyPrev = k; preview_hold(selch, k, 100); active = 60; }
+    }
+    unclip();
+    if (active == 60 && !in.l && prKeyPrev >= 0) { preview_off(selch, prKeyPrev); prKeyPrev = -1; }
+
+    // grid interaction
+    double mt = (in.mx - gx + prScrollX) / ppt;
+    int mk = prTop - (in.my - gy) / keyH;
+    if (mk < 0) mk = 0;
+    if (mk > 127) mk = 127;
+    if (hit(gx, gy, gw, gh) && !consumed) {
+        int found = -1, edge = 0;
+        for (int i = pt->count[selch] - 1; i >= 0; i--) {
+            Note *n = &pt->notes[selch][i];
+            int nx = gx + (int)(n->start * ppt) - prScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
+            int ny = gy + (prTop - n->key) * keyH;
+            if (in.mx >= nx && in.mx < nx + nw && in.my >= ny && in.my < ny + keyH) { found = i; edge = in.mx > nx + nw - 7; break; }
+        }
+        if (found >= 0) SetCursor(LoadCursor(NULL, edge ? IDC_SIZEWE : IDC_SIZEALL));
+        snprintf(status, sizeof(status), "%s%d   Left: draw / move / resize (drag edge)   Right: delete   Wheel: scroll   Ctrl+wheel: zoom   Shift+wheel: pan",
+                 NOTE_NAMES[mk % 12], mk / 12);
+        if (in.lp) {
+            consumed = 1;
+            begin_edit();
+            if (found >= 0) {
+                prNote = found;
+                Note *n = &pt->notes[selch][found];
+                if (edge) { prMode = 2; prPrevKey = -1; }
+                else { prMode = 1; prGrab = mt - n->start; prPrevKey = n->key; preview_hold(selch, n->key, n->vel); }
+            } else if (mt < plen) {
+                int st = (int)(floor(mt / snapT) * snapT);
+                int idx = note_add(pt, selch, st, lastLen, mk, 100);
+                if (idx >= 0) { prNote = idx; prMode = 1; prGrab = mt - st; prPrevKey = mk; preview_hold(selch, mk, 100); }
+            }
+            active = 61;
+        }
+        if (in.rp) { consumed = 1; begin_edit(); active = 62; }
+        if (active == 62 && in.r && found >= 0) note_del(pt, selch, found);
+    }
+    if (active == 61 && in.l && prNote >= 0 && prNote < pt->count[selch]) {
+        Note *n = &pt->notes[selch][prNote];
+        if (prMode == 1) {
+            double ns = floor((mt - prGrab) / snapT + 0.5) * snapT;
+            if (ns < 0) ns = 0;
+            if (ns > plen - 1) ns = plen - 1;
+            n->start = (uint16_t)ns;
+            if (mk != n->key) { preview_off(selch, prPrevKey); n->key = mk; prPrevKey = mk; preview_hold(selch, mk, n->vel); }
+        } else if (prMode == 2) {
+            double ne = floor(mt / snapT + 0.5) * snapT;
+            int nl = (int)(ne - n->start);
+            if (nl < snapT) nl = snapT;
+            n->len = nl;
+            lastLen = nl;
+        }
+    }
+    if (active == 61 && !in.l) {
+        if (prMode == 1 && prNote >= 0 && prNote < pt->count[selch]) lastLen = pt->notes[selch][prNote].len;
+        if (prPrevKey >= 0) preview_off(selch, prPrevKey);
+        prMode = 0; prNote = -1; prPrevKey = -1;
+    }
+
+    // velocity lane
+    int vy = gy + gh + 6, vh = velH;
+    fill(gx, vy, gw, vh, RGB(22, 25, 31));
+    text(X + 10, vy + 4, "Velocity", C_DIM, fSmall);
+    clip(gx, vy, gw, vh);
+    for (int i = 0; i < pt->count[selch]; i++) {
+        Note *n = &pt->notes[selch][i];
+        int nx = gx + (int)(n->start * ppt) - prScrollX;
+        int bh = (int)(n->vel / 127.0f * (vh - 8));
+        fill(nx, vy + vh - bh, 3, bh, CC(ch->color));
+        circle(nx + 1, vy + vh - bh, 3, CC(ch->color), C_WHITE);
+    }
+    unclip();
+    if (hit(gx, vy, gw, vh)) {
+        snprintf(status, sizeof(status), "Drag to set note velocity");
+        if (in.lp && !consumed) { consumed = 1; begin_edit(); active = 63; }
+    }
+    if (active == 63 && in.l) {
+        int v = (int)((vy + vh - in.my) / (float)(vh - 8) * 127);
+        if (v < 1) v = 1;
+        if (v > 127) v = 127;
+        float tol = ppt * snapT * 0.5f; if (tol < 4) tol = 4;
+        for (int i = 0; i < pt->count[selch]; i++) {
+            Note *n = &pt->notes[selch][i];
+            int nx = gx + (int)(n->start * ppt) - prScrollX;
+            if (fabsf((float)(in.mx - nx)) <= tol) n->vel = v;
+        }
+    }
+}
+
+// playlist
+static float plZoom = 70;
+static int plScrollX = 0, plScrollY = 0;
+static int plClip = -1;
+static double plGrab = 0;
+static int patScroll = 0;
+
+static void view_playlist(int X, int Y, int Wd, int Hd) {
+    int listW = 190;
+    rrect(X, Y, listW, Hd, 10, C_PANEL, C_LINE);
+    text(X + 14, Y + 10, "PATTERNS", C_DIM, fSmall);
+    if (button(X + listW - 60, Y + 5, 48, 24, "+ New", 0)) {
+        begin_edit();
+        int n = pattern_new(&P);
+        if (n >= 0) curpat = n; else setToast("Pattern limit reached");
+    }
+    int ly = Y + 38;
+    if (hit(X, ly, listW, Hd - 40) && in.wheel) patScroll -= (int)(in.wheel * 30);
+    int maxPs = P.npat * 30 - (Hd - 46); if (maxPs < 0) maxPs = 0;
+    if (patScroll > maxPs) patScroll = maxPs;
+    if (patScroll < 0) patScroll = 0;
+    clip(X + 1, ly, listW - 2, Hd - 42);
+    for (int i = 0; i < P.npat; i++) {
+        int y = ly + i * 30 - patScroll;
+        int hv = hit(X + 8, y, listW - 16, 26);
+        int sel = i == curpat;
+        rrect(X + 8, y, listW - 16, 26, 8, sel ? mixc(patColor(i), C_BG, 0.55f) : (hv ? C_PANEL3 : C_PANEL2), sel ? patColor(i) : C_LINE);
+        fill(X + 14, y + 7, 12, 12, patColor(i));
+        textl(X + 32, y, listW - 50, 26, P.pat[i].name, C_TEXT, fNorm);
+        if (hv && in.lp && !consumed) { consumed = 1; curpat = i; if (in.dbl) view = 0; }
+        hint(X + 8, y, listW - 16, 26, "Click: choose pattern to paint   Double-click: edit in channel rack");
+    }
+    unclip();
+
+    int px = X + listW + 10, pw = Wd - listW - 10;
+    rrect(px, Y, pw, Hd, 10, C_PANEL, C_LINE);
+    text(px + 14, Y + 10, "PLAYLIST", C_DIM, fSmall);
+    char sl[64]; int slen = song_len_ticks(&P);
+    snprintf(sl, sizeof(sl), "Song: %d bars   %s", slen / TPB, songmode ? "(SONG mode)" : "(switch to SONG to play this)");
+    text(px + 100, Y + 9, sl, songmode ? C_ACC : C_DIM, fNorm);
+    int headW = 130, rulerH = 22, rowH = 44;
+    int gx = px + headW + 4, gy = Y + 36 + rulerH, gw = pw - headW - 10, gh = Hd - 36 - rulerH - 6;
+    if (hit(px, gy - rulerH, pw, gh + rulerH) && in.wheel != 0) {
+        if (ctrl()) {
+            float old = plZoom;
+            plZoom *= in.wheel > 0 ? 1.15f : 1 / 1.15f;
+            if (plZoom < 16) plZoom = 16;
+            if (plZoom > 400) plZoom = 400;
+            double b = (in.mx - gx + plScrollX) / old;
+            plScrollX = (int)(b * plZoom - (in.mx - gx));
+        } else if (shift()) plScrollX -= (int)(in.wheel * 80);
+        else plScrollY -= (int)(in.wheel * 40);
+    }
+    if (plScrollX < 0) plScrollX = 0;
+    int maxY = PLTRACKS * rowH - gh; if (maxY < 0) maxY = 0;
+    if (plScrollY > maxY) plScrollY = maxY;
+    if (plScrollY < 0) plScrollY = 0;
+
+    clip(px + 2, gy, headW + 2, gh);
+    for (int t = 0; t < PLTRACKS; t++) {
+        int y = gy + t * rowH - plScrollY;
+        rrect(px + 8, y + 2, headW - 8, rowH - 4, 8, C_PANEL2, C_LINE);
+        textfield(400 + t, px + 30, y + 9, headW - 30, 24, P.trackname[t], 16, fNorm, C_TEXT);
+        int mh = hit(px + 12, y + 14, 14, 14);
+        circle(px + 19, y + 21, 6, P.trackmute[t] ? RGB(60, 64, 72) : C_OK, mh ? C_TEXT : C_LINE);
+        if (mh && in.lp && !consumed) { consumed = 1; begin_edit(); P.trackmute[t] = !P.trackmute[t]; }
+    }
+    unclip();
+
+    int totalBars = slen / TPB + 64;
+    clip(gx, gy, gw, gh);
+    for (int t = 0; t < PLTRACKS; t++) {
+        int y = gy + t * rowH - plScrollY;
+        fill(gx, y, gw, rowH, t % 2 ? RGB(30, 34, 42) : RGB(34, 38, 47));
+    }
+    for (int b = 0; b < totalBars; b++) {
+        int lx = gx + (int)(b * plZoom) - plScrollX;
+        if (lx < gx - 2 || lx > gx + gw) continue;
+        line(lx, gy, lx, gy + gh, b % 4 == 0 ? RGB(78, 88, 106) : RGB(50, 56, 68));
+        if (plZoom > 90) for (int q = 1; q < 4; q++) { int qx = lx + (int)(q * plZoom / 4); line(qx, gy, qx, gy + gh, RGB(40, 45, 55)); }
+    }
+    for (int i = 0; i < P.nclips; i++) {
+        Clip *cl = &P.clips[i];
+        Pattern *pt = &P.pat[cl->pat];
+        int cx = gx + (int)(cl->bar * plZoom) - plScrollX, cw = (int)(pt->bars * plZoom) - 1;
+        int cy = gy + cl->track * rowH - plScrollY + 2;
+        COLORREF col = patColor(cl->pat);
+        if (P.trackmute[cl->track]) col = mixc(col, C_BG, 0.6f);
+        rrect(cx, cy, cw, rowH - 4, 8, mixc(col, C_BG, 0.55f), col);
+        fill(cx + 1, cy + 1, cw - 2, 15, mixc(col, C_BG, 0.25f));
+        textl(cx + 6, cy, cw - 8, 16, pt->name, RGB(15, 18, 22), fSmall);
+        draw_mini(pt, -1, cx + 3, cy + 17, cw - 6, rowH - 24, col);
+    }
+    if (slen > 0) {
+        int ex = gx + (int)(slen / (double)TPB * plZoom) - plScrollX;
+        line(ex, gy, ex, gy + gh, C_HOT);
+    }
+    if (playing && songmode) {
+        int phx = gx + (int)(uiTick / TPB * plZoom) - plScrollX;
+        line(phx, gy, phx, gy + gh, C_WARN);
+    }
+    unclip();
+    fill(gx, gy - rulerH, gw, rulerH, C_PANEL2);
+    clip(gx, gy - rulerH, gw, rulerH);
+    for (int b = 0; b < totalBars; b++) {
+        int lx = gx + (int)(b * plZoom) - plScrollX;
+        if (lx < gx - 30 || lx > gx + gw) continue;
+        if (plZoom < 30 && b % 4) continue;
+        char bb[8]; snprintf(bb, sizeof(bb), "%d", b + 1);
+        line(lx, gy - rulerH + 10, lx, gy, C_DIM);
+        text(lx + 3, gy - rulerH + 2, bb, C_TEXT, fSmall);
+    }
+    if (songmode) { int phx = gx + (int)(uiTick / TPB * plZoom) - plScrollX; tri(phx - 6, gy - 10, phx + 6, gy - 10, phx, gy, C_WARN); }
+    unclip();
+    if (hit(gx, gy - rulerH, gw, rulerH)) {
+        snprintf(status, sizeof(status), "Click the timeline to jump there (switches to SONG mode)");
+        if (in.lp && !consumed) {
+            consumed = 1;
+            double b = floor((in.mx - gx + plScrollX) / plZoom);
+            if (b < 0) b = 0;
+            songmode = 1;
+            cmdSeek = b * TPB;
+            uiTick = cmdSeek;
+        }
+    }
+
+    double mb = (in.mx - gx + plScrollX) / plZoom;
+    int mtk = (in.my - gy + plScrollY) / rowH;
+    if (mtk < 0) mtk = 0;
+    if (mtk >= PLTRACKS) mtk = PLTRACKS - 1;
+    if (hit(gx, gy, gw, gh) && !consumed) {
+        int found = -1;
+        for (int i = P.nclips - 1; i >= 0; i--) {
+            Clip *cl = &P.clips[i];
+            if (cl->track == mtk && mb >= cl->bar && mb < cl->bar + P.pat[cl->pat].bars) { found = i; break; }
+        }
+        snprintf(status, sizeof(status), "Left: place \"%s\" / drag clips   Right: delete   Wheel: scroll   Shift+wheel: pan   Ctrl+wheel: zoom", P.pat[curpat].name);
+        if (in.lp) {
+            consumed = 1;
+            begin_edit();
+            if (found >= 0) { plClip = found; plGrab = mb - P.clips[found].bar; curpat = P.clips[found].pat; }
+            else if (P.nclips < MAXCLIPS) {
+                int b = (int)floor(mb);
+                P.clips[P.nclips] = (Clip){(int16_t)mtk, (int16_t)curpat, (int16_t)b, 0};
+                plClip = P.nclips++;
+                plGrab = mb - b;
+            }
+            active = 70;
+        }
+        if (in.rp) { consumed = 1; begin_edit(); active = 71; }
+        if (active == 71 && in.r && found >= 0) { P.clips[found] = P.clips[--P.nclips]; }
+    }
+    if (active == 70 && in.l && plClip >= 0 && plClip < P.nclips) {
+        int nb = (int)floor(mb - plGrab + 0.5);
+        if (nb < 0) nb = 0;
+        P.clips[plClip].bar = nb;
+        P.clips[plClip].track = mtk;
+    }
+    if (active == 70 && !in.l) plClip = -1;
+}
+
+// mixer
+static void view_mixer(int X, int Y, int Wd, int Hd) {
+    rrect(X, Y, Wd, Hd, 10, C_PANEL, C_LINE);
+    text(X + 14, Y + 10, "MIXER", C_DIM, fSmall);
+    int sw = 128, gap = 8;
+    int total = NMIX * (sw + gap);
+    int sx0 = X + (Wd - total) / 2; if (sx0 < X + 10) sx0 = X + 10;
+    int anySolo = 0;
+    for (int m = 1; m < NMIX; m++) if (P.mix[m].solo) anySolo = 1;
+    for (int m = 0; m < NMIX; m++) {
+        Insert *ins = &P.mix[m];
+        int x = sx0 + m * (sw + gap) + (m > 0 ? 16 : 0), y = Y + 36;
+        int h = Hd - 46;
+        int dim = ins->mute || (m > 0 && anySolo && !ins->solo);
+        rrect(x, y, sw, h, 10, m == 0 ? RGB(36, 40, 52) : C_PANEL2, m == 0 ? C_ACC : C_LINE);
+        textfield(500 + m, x + 8, y + 8, sw - 16, 24, ins->name, 16, fBold, dim ? C_DIM : C_TEXT);
+        int fy = y + 44, fh = h - 330; if (fh < 80) fh = 80;
+        meter(x + 14, fy, 8, fh, peaks[m][0]);
+        meter(x + 24, fy, 8, fh, peaks[m][1]);
+        vfader(3000 + m * 10, x + 56, fy, 30, fh, &ins->vol, 1.25f, 0.8f);
+        float db = ins->vol > 0.0001f ? 20.0f * log10f(ins->vol) : -99;
+        char dbb[16]; if (db < -60) strcpy(dbb, "-inf"); else snprintf(dbb, sizeof(dbb), "%.1f dB", db);
+        textc(x, fy + fh + 6, sw, 16, dbb, C_DIM, fSmall);
+        int ky = fy + fh + 44;
+        knob(3000 + m * 10 + 1, x + 34, ky, 15, &ins->pan, -1, 1, 0, "Pan", "Pan");
+        knob(3000 + m * 10 + 2, x + 94, ky, 15, &ins->lp, 0, 1, 1, "Filter", "Low-pass filter");
+        ky += 58;
+        knob(3000 + m * 10 + 3, x + 34, ky, 15, &ins->delay, 0, 1, 0, "Delay", "Ping-pong delay (dotted 1/8)");
+        if (m == 0) knob(3000 + m * 10 + 4, x + 94, ky, 15, &P.revsize, 0, 1, 0.6f, "Rev Size", "Reverb room size");
+        else knob(3000 + m * 10 + 4, x + 94, ky, 15, &ins->reverb, 0, 1, 0, "Reverb", "Reverb send");
+        ky += 40;
+        int bw = (sw - 24) / 2;
+        if (button(x + 8, ky, bw, 24, "Mute", ins->mute)) { begin_edit(); ins->mute = !ins->mute; }
+        if (m > 0 && button(x + 16 + bw, ky, bw, 24, "Solo", ins->solo)) { begin_edit(); ins->solo = !ins->solo; }
+        ky += 32;
+        int ny = ky;
+        for (int c = 0; c < P.nch && ny < y + h - 16; c++) {
+            if (P.ch[c].mix != m) continue;
+            fill(x + 10, ny + 4, 6, 6, CC(P.ch[c].color));
+            textl(x + 20, ny - 1, sw - 26, 15, P.ch[c].name, C_DIM, fSmall);
+            ny += 15;
+        }
+    }
+}
+
+// ---------- frame ----------
+static int tabsX;
+
+static void header(void) {
+    fill(0, 0, W, 34, C_PANEL);
+    line(0, 34, W, 34, C_LINE);
+    text(14, 4, "PULSE", C_ACC, fLogo);
+    int x = 100;
+    struct { const char *n; int id; } fb[] = {{"New", 1}, {"Open", 2}, {"Save", 3}, {"Save As", 4}, {"Export WAV", 5}, {"Undo", 6}, {"Redo", 7}};
+    for (int i = 0; i < 7; i++) {
+        int w = textw(fb[i].n, fNorm) + 20;
+        if (i == 5) x += 14;
+        if (button(x, 5, w, 24, fb[i].n, 0)) {
+            switch (fb[i].id) {
+            case 1: new_project(); break;
+            case 2: do_open(); break;
+            case 3: do_save(0); break;
+            case 4: do_save(1); break;
+            case 5: do_export(); break;
+            case 6: do_undo(); break;
+            case 7: do_redo(); break;
+            }
+        }
+        x += w + 6;
+    }
+    char fn[200];
+    const wchar_t *base = curFile[0] ? wcsrchr(curFile, L'\\') : NULL;
+    base = base ? base + 1 : (curFile[0] ? curFile : L"Untitled");
+    WideCharToMultiByte(CP_UTF8, 0, base, -1, fn, sizeof(fn) - 4, NULL, NULL);
+    if (dirty) strcat(fn, " *");
+    text(x + 16, 8, fn, C_DIM, fNorm);
+
+    char ub[96];
+    COLORREF uc = C_DIM;
+    switch (updState) {
+    case 0: snprintf(ub, sizeof(ub), "Build %d - checking for updates...", BUILD_ID); break;
+    case 1: snprintf(ub, sizeof(ub), "Build %d - up to date", BUILD_ID); uc = C_OK; break;
+    case 2: snprintf(ub, sizeof(ub), "Downloading build %d...", updLatest); uc = C_WARN; break;
+    case 3: snprintf(ub, sizeof(ub), "Build %d ready - click to restart", updLatest); uc = C_WARN; break;
+    default: snprintf(ub, sizeof(ub), "Build %d - offline", BUILD_ID); break;
+    }
+    int uw = textw(ub, fNorm) + 24;
+    if (updState == 3) {
+        if (button(W - uw - 12, 5, uw, 24, ub, 1)) apply_update_and_restart();
+    } else text(W - uw, 8, ub, uc, fNorm);
+
+    // transport row
+    fill(0, 35, W, 50, RGB(26, 30, 37));
+    line(0, 85, W, 85, C_LINE);
+    int y = 42;
+    int phv = hit(14, y, 46, 36);
+    rrect(14, y, 46, 36, 10, phv ? C_PANEL3 : C_PANEL2, playing ? C_OK : C_LINE);
+    playIcon(14, y, 46, 36, playing);
+    if (phv && in.lp && !consumed) { consumed = 1; cmdPlay = playing ? 2 : 1; }
+    hint(14, y, 46, 36, "Play / stop (Space)");
+    int shv = hit(66, y, 40, 36);
+    rrect(66, y, 40, 36, 10, shv ? C_PANEL3 : C_PANEL2, C_LINE);
+    fill(80, y + 12, 12, 12, C_HOT);
+    if (shv && in.lp && !consumed) { consumed = 1; cmdPlay = 2; }
+    hint(66, y, 40, 36, "Stop and rewind");
+    if (button(118, y + 4, 54, 28, "PAT", !songmode)) { songmode = 0; cmdSeek = 0; }
+    if (button(174, y + 4, 60, 28, "SONG", songmode)) { songmode = 1; cmdSeek = 0; }
+    hint(118, y + 4, 116, 28, "PAT plays the current pattern on loop, SONG plays the playlist");
+
+    int bhv = hit(248, y, 104, 36);
+    rrect(248, y, 104, 36, 10, RGB(12, 14, 18), bhv || active == 10 ? C_ACC : C_LINE);
+    char bpm[24]; snprintf(bpm, sizeof(bpm), "%.1f", P.bpm);
+    text(258, y + 5, bpm, C_ACC, fMono);
+    text(258 + textw(bpm, fMono) + 6, y + 13, "BPM", C_DIM, fSmall);
+    if (bhv && in.lp && !consumed) { consumed = 1; active = 10; dragY0 = in.my; dragV0 = P.bpm; begin_edit(); }
+    if (bhv && in.wheel && !active) { begin_edit(); P.bpm += in.wheel * (shift() ? 0.1f : 1.0f); gestureUndo = 0; }
+    if (active == 10 && in.l) {
+        P.bpm = dragV0 + (dragY0 - in.my) * (shift() ? 0.05f : 0.5f);
+        if (!shift()) P.bpm = floorf(P.bpm + 0.5f);
+    }
+    if (P.bpm < 40) P.bpm = 40;
+    if (P.bpm > 300) P.bpm = 300;
+    hint(248, y, 104, 36, "Tempo - drag up/down or scroll (shift = fine)");
+    knob(11, 378, y + 15, 14, &P.swing, 0, 1, 0, NULL, "Swing");
+    textc(358, y + 30, 40, 12, "Swing", C_DIM, fSmall);
+
+    rrect(410, y, 128, 36, 10, RGB(12, 14, 18), C_LINE);
+    double t = uiTick;
+    int bar = (int)(t / TPB), beat = (int)(fmod(t, TPB) / 16), stp = (int)(fmod(t, 16) / TPS);
+    char pos[32]; snprintf(pos, sizeof(pos), "%03d:%d:%d", bar + 1, beat + 1, stp + 1);
+    text(422, y + 5, pos, C_TEXT, fMono);
+    hint(410, y, 128, 36, "Bar : beat : step");
+    if (button(546, y + 4, 54, 28, "Metro", P.metronome)) { begin_edit(); P.metronome = !P.metronome; }
+
+    x = 614;
+    if (button(x, y + 4, 26, 28, "<", 0)) curpat = (curpat + P.npat - 1) % P.npat;
+    hint(x, y + 4, 26, 28, "Previous pattern (Up arrow)");
+    fill(x + 30, y + 4, 6, 28, patColor(curpat));
+    textfield(300 + curpat, x + 38, y + 4, 124, 28, P.pat[curpat].name, 24, fBold, C_TEXT);
+    if (button(x + 166, y + 4, 26, 28, ">", 0)) curpat = (curpat + 1) % P.npat;
+    hint(x + 166, y + 4, 26, 28, "Next pattern (Down arrow)");
+    x -= 26;
+    if (button(x + 222, y + 4, 30, 28, "+", 0)) {
+        begin_edit();
+        int n = pattern_new(&P);
+        if (n >= 0) curpat = n; else setToast("Pattern limit reached");
+    }
+    hint(x + 222, y + 4, 30, 28, "New pattern");
+
+    tabsX = x + 262;
+    static const char *tabs[] = {"Rack", "Piano Roll", "Playlist", "Mixer"};
+    static const char *tabHints[] = {"Channel Rack (F6)", "Piano Roll (F7)", "Playlist (F5)", "Mixer (F9)"};
+    int tx = tabsX;
+    for (int i = 0; i < 4; i++) {
+        int w = textw(tabs[i], fNorm) + 22;
+        if (button(tx, y + 4, w, 28, tabs[i], view == i)) view = i;
+        hint(tx, y + 4, w, 28, tabHints[i]);
+        tx += w + 6;
+    }
+    int mx = W - 70;
+    if (mx > tx + 10) {
+        meter(mx, y + 2, 10, 32, peaks[0][0]);
+        meter(mx + 13, y + 2, 10, 32, peaks[0][1]);
+        text(mx + 28, y + 10, "OUT", C_DIM, fSmall);
+    }
+}
+
+static void handle_keys(void) {
+    if (editBuf) {
+        for (int i = 0; i < in.ntyped; i++) {
+            char ch = in.typed[i];
+            int len = (int)strlen(editBuf);
+            if (ch == 8) { if (len) editBuf[len - 1] = 0; }
+            else if (ch == 13 || ch == 27) { editBuf = NULL; break; }
+            else if (ch >= 32 && ch < 127 && len < editCap - 1) { editBuf[len] = ch; editBuf[len + 1] = 0; }
+        }
+        return;
+    }
+    if (in.kp[VK_SPACE]) cmdPlay = playing ? 2 : 1;
+    if (in.kp[VK_F5]) view = 2;
+    if (in.kp[VK_F6]) view = 0;
+    if (in.kp[VK_F7]) view = 1;
+    if (in.kp[VK_F9]) view = 3;
+    if (ctrl()) {
+        if (in.kp['Z']) { if (shift()) do_redo(); else do_undo(); }
+        if (in.kp['Y']) do_redo();
+        if (in.kp['S']) do_save(shift());
+        if (in.kp['O']) do_open();
+        if (in.kp['N']) new_project();
+        if (in.kp['E']) do_export();
+        return;
+    }
+    if (in.kp[VK_UP]) curpat = (curpat + P.npat - 1) % P.npat;
+    if (in.kp[VK_DOWN]) curpat = (curpat + 1) % P.npat;
+    if (in.kp[VK_OEM_4] && kbOct > -3) kbOct--;
+    if (in.kp[VK_OEM_6] && kbOct < 3) kbOct++;
+    if (P.nch > 0) {
+        for (int vk = '0'; vk <= 'Z'; vk++) {
+            int k = qwerty_note(vk);
+            if (k < 0) continue;
+            if (in.kp[vk]) { heldKey[vk] = k + 1; preview_hold(selch, k, 105); prKeyPrev = k; }
+            if (!in.key[vk] && heldKey[vk]) { preview_off(selch, heldKey[vk] - 1); heldKey[vk] = 0; if (prKeyPrev == k) prKeyPrev = -1; }
+        }
+    }
+}
+
+static void frame(void) {
+    consumed = 0;
+    status[0] = 0;
+    if (in.lp && editBuf) {
+        editBuf = NULL;
+    }
+    if (curpat >= P.npat) curpat = P.npat - 1;
+    if (curpat < 0) curpat = 0;
+    if (selch >= P.nch) selch = P.nch - 1;
+    if (selch < 0) selch = 0;
+
+    handle_keys();
+
+    fill(0, 0, W, H, C_BG);
+    int top = 92, bottom = H - 26;
+    int X = 8, Wd = W - 16, Hd = bottom - top;
+    switch (view) {
+    case 0: view_rack(X, top, Wd, Hd); break;
+    case 1: view_piano(X, top, Wd, Hd); break;
+    case 2: view_playlist(X, top, Wd, Hd); break;
+    case 3: view_mixer(X, top, Wd, Hd); break;
+    }
+    header();
+
+    fill(0, H - 24, W, 24, C_PANEL);
+    line(0, H - 24, W, H - 24, C_LINE);
+    if (audioFail) text(10, H - 21, "No audio device found!", C_HOT, fNorm);
+    else text(10, H - 21, status[0] ? status : "Space: play   F5 Playlist   F6 Rack   F7 Piano roll   F9 Mixer   Ctrl+Z undo   Ctrl+S save   Z-M / Q-P: play notes", C_DIM, fNorm);
+    if (toast[0] && GetTickCount() - toastTime < 2500) {
+        int tw = textw(toast, fBold) + 30;
+        rrect(W / 2 - tw / 2, H - 70, tw, 34, 12, C_PANEL3, C_ACC);
+        textc(W / 2 - tw / 2, H - 70, tw, 34, toast, C_TEXT, fBold);
+    }
+
+    if (!in.l && !in.r) { gestureUndo = 0; if (active != 60) active = 0; }
+    if (active == 60 && !in.l) active = 0;
+
+    // sync with engine
+    EnterCriticalSection(&cs);
+    if (memcmp(EP, &P, sizeof(Project))) memcpy(EP, &P, sizeof(Project));
+    if (eng->songmode != songmode || eng->curpat != curpat) {
+        eng->songmode = songmode; eng->curpat = curpat;
+    }
+    if (cmdPlay == 1) { if (cmdSeek >= 0) eng->tick = cmdSeek; else eng->tick = songmode ? eng->tick : 0; eng->playing = 1; }
+    else if (cmdPlay == 2) {
+        eng->playing = 0; eng->tick = 0;
+        for (int i = 0; i < MAXVOICES; i++) if (eng->v[i].active && eng->v[i].len > eng->v[i].age) eng->v[i].len = eng->v[i].age;
+    }
+    if (cmdSeek >= 0 && cmdPlay != 2) eng->tick = cmdSeek;
+    cmdPlay = 0; cmdSeek = -1;
+    for (int i = 0; i < npq; i++) {
+        if (pq[i].on) engine_noteon(eng, pq[i].ch, pq[i].key, pq[i].vel, pq[i].hold ? (int64_t)SR * 30 : SR / 3);
+        else engine_noteoff(eng, pq[i].ch, pq[i].key);
+    }
+    npq = 0;
+    playing = eng->playing;
+    uiTick = eng->tick;
+    for (int m = 0; m < NMIX; m++) { peaks[m][0] = eng->peakL[m]; peaks[m][1] = eng->peakR[m]; }
+    LeaveCriticalSection(&cs);
+}
+
+// ---------- window ----------
+static void make_backbuffer(void) {
+    HDC wdc = GetDC(hwnd);
+    if (!dc) dc = CreateCompatibleDC(wdc);
+    if (bmp) { SelectObject(dc, oldbmp); DeleteObject(bmp); }
+    bmp = CreateCompatibleBitmap(wdc, W, H);
+    oldbmp = SelectObject(dc, bmp);
+    ReleaseDC(hwnd, wdc);
+}
+
+static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (!hwnd) hwnd = h;
+    switch (msg) {
+    case WM_SIZE:
+        if (LOWORD(lp) > 0 && HIWORD(lp) > 0) { W = LOWORD(lp); H = HIWORD(lp); make_backbuffer(); }
+        return 0;
+    case WM_GETMINMAXINFO: ((MINMAXINFO *)lp)->ptMinTrackSize = (POINT){1100, 700}; return 0;
+    case WM_MOUSEMOVE: in.mx = GET_X_LPARAM(lp); in.my = GET_Y_LPARAM(lp); return 0;
+    case WM_LBUTTONDOWN: SetCapture(h); in.l = 1; in.lp = 1; return 0;
+    case WM_LBUTTONDBLCLK: SetCapture(h); in.l = 1; in.lp = 1; in.dbl = 1; return 0;
+    case WM_LBUTTONUP: ReleaseCapture(); in.l = 0; in.lr = 1; return 0;
+    case WM_RBUTTONDOWN: SetCapture(h); in.r = 1; in.rp = 1; return 0;
+    case WM_RBUTTONUP: ReleaseCapture(); in.r = 0; in.rr = 1; return 0;
+    case WM_MOUSEWHEEL: in.wheel += GET_WHEEL_DELTA_WPARAM(wp) / 120.0f; return 0;
+    case WM_KEYDOWN: case WM_SYSKEYDOWN:
+        if (wp < 256) { if (!(lp & (1 << 30))) in.kp[wp] = 1; in.key[wp] = 1; }
+        if (wp == VK_F10 || wp == VK_MENU) return 0;
+        break;
+    case WM_KEYUP: case WM_SYSKEYUP:
+        if (wp < 256) in.key[wp] = 0;
+        return 0;
+    case WM_CHAR:
+        if (in.ntyped < 63) in.typed[in.ntyped++] = (char)wp;
+        return 0;
+    case WM_KILLFOCUS:
+        memset(in.key, 0, sizeof(in.key));
+        in.l = in.r = 0;
+        return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) { SetCursor(LoadCursor(NULL, IDC_ARROW)); return TRUE; }
+        break;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC pdc = BeginPaint(h, &ps);
+        BitBlt(pdc, 0, 0, W, H, dc, 0, 0, SRCCOPY);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_CLOSE: running = 0; return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static HFONT mkfont(int h, int weight, const char *face) {
+    return CreateFontA(-h, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
+}
+
+static void update_title(void) {
+    static int lastDirty = -1;
+    static wchar_t lastFile[MAX_PATH];
+    if (lastDirty == dirty && !wcscmp(lastFile, curFile)) return;
+    lastDirty = dirty; wcscpy(lastFile, curFile);
+    wchar_t t[MAX_PATH + 40];
+    const wchar_t *base = curFile[0] ? wcsrchr(curFile, L'\\') : NULL;
+    base = base ? base + 1 : (curFile[0] ? curFile : L"Untitled");
+    swprintf(t, MAX_PATH + 40, L"Pulse - %ls%ls", base, dirty ? L" *" : L"");
+    SetWindowTextW(hwnd, t);
+}
+
+int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, LPWSTR cmdline, int show) {
+    (void)prev; (void)cmdline;
+    startTime = GetTickCount();
+    timeBeginPeriod(1);
+    GetModuleFileNameW(NULL, exePath, MAX_PATH);
+    swprintf(newPath, MAX_PATH, L"%ls.new", exePath);
+    swprintf(oldPath, MAX_PATH, L"%ls.old", exePath);
+    DeleteFileW(oldPath);
+    DeleteFileW(newPath);
+
+    wchar_t appdata[MAX_PATH];
+    if (SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata) != S_OK) wcscpy(appdata, L".");
+    swprintf(dataDir, MAX_PATH, L"%ls\\Pulse", appdata);
+    CreateDirectoryW(dataDir, NULL);
+    swprintf(sessionPath, MAX_PATH, L"%ls\\session.pulse", dataDir);
+    swprintf(sessionPathTxt, MAX_PATH, L"%ls\\session.path", dataDir);
+
+    InitializeCriticalSection(&cs);
+    if (!load_from(sessionPath, &P)) project_default(&P);
+    else {
+        FILE *f = _wfopen(sessionPathTxt, L"rb");
+        if (f) { size_t n = fread(curFile, sizeof(wchar_t), MAX_PATH - 1, f); curFile[n] = 0; fclose(f); }
+    }
+    EP = malloc(sizeof(Project));
+    memcpy(EP, &P, sizeof(Project));
+    eng = engine_create(EP);
+
+    fSmall = mkfont(12, FW_NORMAL, "Segoe UI");
+    fNorm = mkfont(14, FW_NORMAL, "Segoe UI");
+    fBold = mkfont(14, FW_SEMIBOLD, "Segoe UI");
+    fBig = mkfont(20, FW_BOLD, "Segoe UI");
+    fMono = mkfont(22, FW_BOLD, "Consolas");
+    fLogo = mkfont(24, FW_HEAVY, "Segoe UI");
+    penThick = CreatePen(PS_SOLID, 3, C_ACC);
+
+    WNDCLASSEXW wc = {sizeof(wc)};
+    wc.style = CS_DBLCLKS | CS_OWNDC;
+    wc.lpfnWndProc = wndproc;
+    wc.hInstance = hi;
+    wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
+    wc.hIconSm = wc.hIcon;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.lpszClassName = L"PulseDAW";
+    RegisterClassExW(&wc);
+    RECT wr = {0, 0, W, H};
+    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+    hwnd = CreateWindowExW(0, L"PulseDAW", L"Pulse", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                           wr.right - wr.left, wr.bottom - wr.top, NULL, NULL, hi, NULL);
+    make_backbuffer();
+    ShowWindow(hwnd, (show == SW_SHOWMINIMIZED || show == SW_MINIMIZE || show == SW_SHOWMINNOACTIVE) ? show : SW_SHOWMAXIMIZED);
+
+    audioThread = CreateThread(NULL, 0, audio_thread, NULL, 0, NULL);
+    CreateThread(NULL, 0, upd_thread, NULL, 0, NULL);
+
+    DWORD lastAuto = GetTickCount();
+    while (running) {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) running = 0;
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        if (!running) break;
+        DWORD t0 = GetTickCount();
+        frame();
+        HDC wdc = GetDC(hwnd);
+        BitBlt(wdc, 0, 0, W, H, dc, 0, 0, SRCCOPY);
+        ReleaseDC(hwnd, wdc);
+        update_title();
+        in.lp = in.lr = in.rp = in.rr = in.dbl = 0;
+        in.wheel = 0; in.ntyped = 0;
+        memset(in.kp, 0, sizeof(in.kp));
+
+        if (updState == 3 && !userEdited && GetTickCount() - startTime < 20000) apply_update_and_restart();
+        if (autosaveDirty && GetTickCount() - lastAuto > 30000) { autosave(); lastAuto = GetTickCount(); }
+
+        DWORD el = GetTickCount() - t0;
+        if (el < 15) Sleep(15 - el);
+    }
+    if (!noFinalSave) autosave();
+    if (updState == 3) swap_in_update();
+    WaitForSingleObject(audioThread, 500);
+    DestroyWindow(hwnd);
+    timeEndPeriod(1);
+    return 0;
+}

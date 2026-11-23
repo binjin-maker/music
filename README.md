@@ -1,2 +1,55 @@
-# music
-afsgdb
+# Pulse
+
+A pattern-based music maker for Windows. It has a channel rack step sequencer, piano roll, playlist and mixer, plus built-in synths and drums. It's a single small native exe with no installer or dependencies, and it updates itself from this repo.
+
+## Install
+
+1. Download [`release/Pulse.ex_`](release/Pulse.ex_)
+2. Rename it to `Pulse.exe` and run it
+
+After that it keeps itself updated (see below).
+
+## Auto-update
+
+- On launch and every 20 seconds after, Pulse asks the GitHub API for the newest commit on `main`. It sends an ETag, so the repeat checks don't count against the API limit.
+- It then downloads `release/Pulse.ex_` pinned to that exact commit. That skips the raw-file CDN cache, so a new push shows up within ~20s instead of ~5 min.
+- If the update arrives in the first 20s after launch and you haven't edited anything, Pulse restarts into it on its own. Otherwise a **"Build N ready - click to restart"** button shows up top right. If you never click it, the update installs when you close Pulse.
+- Your session is autosaved to `%APPDATA%\Pulse` and restored on every launch, so updates never lose work.
+
+## Views
+
+| Key | View | What it does |
+|---|---|---|
+| F6 | **Rack** | One row per instrument. Click steps to toggle (drag to paint, right-drag to erase). Each row has volume/pan knobs and a mute LED. Click a name to select and audition it, double-click to open the piano roll. The right panel edits the selected instrument. |
+| F7 | **Piano Roll** | Click to draw notes, drag to move, drag the right edge to resize, right-click to delete. Has a velocity lane, snap (1/4 step to beat), quantize and octave shift. Ctrl+wheel zooms, shift+wheel pans. |
+| F5 | **Playlist** | Pick a pattern on the left, then click the grid to place it. Drag clips to move them, right-click to delete. Click the timeline to jump there. 16 tracks with mute. |
+| F9 | **Mixer** | Master + 8 inserts with fader, meters, pan, low-pass filter, ping-pong delay and reverb send. Mute/solo on each insert. |
+
+**PAT** loops the current pattern and **SONG** plays the playlist.
+
+## Instruments
+
+Drums: Kick, Snare, Clap, Hat, Open Hat (choked by Hat), Tom, 808.
+Synths: Bass, Lead, Pad, Pluck, Keys, Supersaw, Sub. The subtractive synth has saw/square/tri/sine/noise waves, up to 3 unison voices, a sub osc, a resonant filter with its own envelope, and ADSR.
+
+## Keys
+
+- **Space**: play/stop
+- **Z-M / Q-P**: play the selected instrument like a piano. **[ ]** changes octave.
+- **Up/Down**: change pattern
+- **Ctrl+Z / Ctrl+Y**: undo/redo
+- **Ctrl+S**: save (Ctrl+Shift+S: save as)
+- **Ctrl+O**: open
+- **Ctrl+N**: new
+- **Ctrl+E**: export WAV
+- Knobs: drag up/down (shift = fine), scroll, right-click to reset
+
+## Building
+
+Cross-compiles from Linux with mingw-w64:
+
+```
+./build.sh
+```
+
+This bumps `release/build.txt` and writes `release/Pulse.ex_`. Commit both together and push; running copies pick it up within ~20s.
