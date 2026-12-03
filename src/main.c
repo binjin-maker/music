@@ -1169,6 +1169,275 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
     }
 }
 
+
+// pixie: stacked multi-sound piano roll, per-lane key range (stored in Channel.spare: 0=in pixie, 1=lo, 2=hi)
+static float pxZoom = 20;
+static int pxScrollX = 0, pxScrollY = 0;
+static int pxCh = -1, pxNote = -1, pxMode = 0, pxPrevKey = -1;
+static double pxGrab;
+static int laneY[MAXCH], laneKH[MAXCH], laneLo[MAXCH], laneHi[MAXCH];
+
+static void lane_range(Channel *c, int *lo, int *hi) {
+    if (c->spare[2] <= 0) { *lo = c->type == IT_SYNTH ? 48 : 56; *hi = c->type == IT_SYNTH ? 72 : 64; }
+    else { *lo = (int)c->spare[1]; *hi = (int)c->spare[2]; }
+}
+static void set_range(Channel *c, int lo, int hi) {
+    if (lo < 0) lo = 0;
+    if (hi > 127) hi = 127;
+    if (lo > 127) lo = 127;
+    if (hi < 0) hi = 0;
+    if (hi < lo) hi = lo;
+    c->spare[1] = (float)lo; c->spare[2] = (float)hi;
+}
+static void key_name(int k, char *out) { sprintf(out, "%s%d", NOTE_NAMES[k % 12], k / 12); }
+
+static void view_pixie(int X, int Y, int Wd, int Hd) {
+    rrect(X, Y, Wd, Hd, 10, C_PANEL, C_LINE);
+    text(X + 14, Y + 10, "PIXIE", C_HOT, fSmall);
+    int K = curpat;
+    Pattern *pt = &P.pat[K];
+    int x = X + 70;
+    text(x, Y + 9, "Snap", C_DIM, fNorm);
+    static const int snaps[] = {1, 2, 4, 16};
+    static const char *snapN[] = {"1/4", "1/2", "Step", "Beat"};
+    for (int i = 0; i < 4; i++) if (button(x + 40 + i * 48, Y + 5, 44, 24, snapN[i], snapT == snaps[i])) snapT = snaps[i];
+    bars_picker(x + 250, Y + 5, K);
+    int plen = pt->bars * TPB;
+    if (button(X + Wd - 190, Y + 5, 84, 24, "Add all", 0)) { begin_edit(); for (int c = 0; c < P.nch; c++) P.ch[c].spare[0] = 1; }
+    if (button(X + Wd - 100, Y + 5, 86, 24, "Remove all", 0)) { begin_edit(); for (int c = 0; c < P.nch; c++) P.ch[c].spare[0] = 0; }
+
+    int cy = Y + 36;
+    text(X + 14, cy + 4, "Sounds", C_DIM, fNorm);
+    int ax = X + 70;
+    for (int c = 0; c < P.nch; c++) {
+        Channel *ch = &P.ch[c];
+        int w = textw(ch->name, fNorm) + 26;
+        if (ax + w > X + Wd - 12) break;
+        int on = ch->spare[0] > 0.5f;
+        int hv = hit(ax, cy, w, 24);
+        rrect(ax, cy, w, 24, 8, on ? mixc(CC(ch->color), C_BG, 0.55f) : (hv ? C_PANEL3 : C_PANEL2), on ? CC(ch->color) : C_LINE);
+        circle(ax + 10, cy + 12, 4, on ? CC(ch->color) : C_PANEL3, on ? CC(ch->color) : C_DIM);
+        textl(ax + 19, cy, w - 20, 24, ch->name, on ? C_WHITE : C_DIM, fNorm);
+        if (hv && in.lp && !consumed) { consumed = 1; begin_edit(); ch->spare[0] = on ? 0.0f : 1.0f; }
+        hint(ax, cy, w, 24, "Toggle this sound's lane in Pixie");
+        ax += w + 6;
+    }
+
+    int headW = 196, kbW = 30, rulerH = 20;
+    int gx = X + headW + kbW + 6, gy = Y + 68 + rulerH, gw = X + Wd - 6 - gx, gh = Y + Hd - 6 - gy;
+    float ppt = pxZoom / TPS;
+
+    int total = 0, nl = 0;
+    for (int c = 0; c < P.nch; c++) {
+        if (P.ch[c].spare[0] < 0.5f) continue;
+        int lo, hi; lane_range(&P.ch[c], &lo, &hi);
+        int rows = hi - lo + 1, kh = 10;
+        if (rows * kh < 64) kh = (64 + rows - 1) / rows;
+        total += rows * kh + 8; nl++;
+    }
+    if (!nl) { textc(X, gy, Wd, 60, "Click sounds above to give them a lane", C_DIM, fBold); return; }
+
+    if (hit(X, gy - rulerH, Wd, gh + rulerH) && in.wheel != 0) {
+        if (ctrl()) {
+            float old = pxZoom;
+            pxZoom *= in.wheel > 0 ? 1.15f : 1 / 1.15f;
+            if (pxZoom < 4) pxZoom = 4;
+            if (pxZoom > 90) pxZoom = 90;
+            double t = (in.mx - gx + pxScrollX) / (old / TPS);
+            pxScrollX = (int)(t * pxZoom / TPS - (in.mx - gx));
+        } else if (shift()) pxScrollX -= (int)(in.wheel * 60);
+        else pxScrollY -= (int)(in.wheel * 50);
+    }
+    static int panX, panY;
+    if (hit(X, gy - rulerH, Wd, gh + rulerH) && in.mp && !consumed) { consumed = 1; active = 80; panX = in.mx; panY = in.my; }
+    if (active == 80 && in.m) {
+        pxScrollX -= in.mx - panX; pxScrollY -= in.my - panY;
+        panX = in.mx; panY = in.my;
+        SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+    }
+    ppt = pxZoom / TPS;
+    int maxSX = (int)(plen * ppt) - gw + 40; if (maxSX < 0) maxSX = 0;
+    if (pxScrollX > maxSX) pxScrollX = maxSX;
+    if (pxScrollX < 0) pxScrollX = 0;
+    int maxSY = total - gh; if (maxSY < 0) maxSY = 0;
+    if (pxScrollY > maxSY) pxScrollY = maxSY;
+    if (pxScrollY < 0) pxScrollY = 0;
+
+    int t0 = (int)(pxScrollX / ppt) / TPS * TPS, t1 = (int)((pxScrollX + gw) / ppt) + TPS;
+    if (t1 > plen) t1 = plen;
+    int endx = gx + (int)(plen * ppt) - pxScrollX;
+
+    for (int c = 0; c < MAXCH; c++) laneY[c] = -100000;
+    clip(X + 1, gy, Wd - 2, gh);
+    int acc = 0;
+    for (int c = 0; c < P.nch; c++) {
+        Channel *ch = &P.ch[c];
+        if (ch->spare[0] < 0.5f) continue;
+        int lo, hi; lane_range(ch, &lo, &hi);
+        int rows = hi - lo + 1, kh = 10;
+        if (rows * kh < 64) kh = (64 + rows - 1) / rows;
+        int lh = rows * kh;
+        int ly = gy + acc - pxScrollY;
+        acc += lh + 8;
+        laneY[c] = ly; laneKH[c] = kh; laneLo[c] = lo; laneHi[c] = hi;
+        if (ly > gy + gh || ly + lh < gy) continue;
+        COLORREF cc = CC(ch->color);
+
+        rrect(X + 8, ly, headW - 4, lh, 8, C_PANEL2, c == selch ? cc : C_LINE);
+        fill(X + 12, ly + 6, 4, lh - 12, cc);
+        textl(X + 22, ly + 2, headW - 50, 20, ch->name, C_TEXT, fBold);
+#define VIS(yy) ((yy) >= gy && (yy) + 18 <= gy + gh)
+        if (VIS(ly + 2) && hit(X + 22, ly + 2, headW - 50, 20) && in.lp && !consumed) { consumed = 1; selch = c; preview(c, (lo + hi) / 2, 100); }
+        if (VIS(ly + 3) && button(X + headW - 26, ly + 3, 20, 18, "x", 0)) { begin_edit(); ch->spare[0] = 0; }
+        hint(X + headW - 26, ly + 3, 20, 18, "Remove lane");
+        char kb[8];
+        int ry = ly + 24;
+        if (VIS(ry)) {
+        text(X + 22, ry + 3, "Hi", C_DIM, fSmall);
+        if (button(X + 42, ry, 20, 18, "-", 0)) { begin_edit(); set_range(ch, lo, hi - 1); }
+        key_name(hi, kb); textc(X + 64, ry, 42, 18, kb, C_ACC, fBold);
+        if (button(X + 108, ry, 20, 18, "+", 0)) { begin_edit(); set_range(ch, lo, hi + 1); }
+        if (button(X + 132, ry, 36, 18, "+12", 0)) { begin_edit(); set_range(ch, lo, hi + 12); }
+        hint(X + 22, ry, 150, 18, "Highest key shown in this lane (+12 = up an octave)");
+        }
+        ry += 20;
+        if (ry + 18 <= ly + lh && VIS(ry)) {
+            text(X + 22, ry + 3, "Lo", C_DIM, fSmall);
+            if (button(X + 42, ry, 20, 18, "-", 0)) { begin_edit(); set_range(ch, lo - 1, hi); }
+            key_name(lo, kb); textc(X + 64, ry, 42, 18, kb, C_ACC, fBold);
+            if (button(X + 108, ry, 20, 18, "+", 0)) { begin_edit(); set_range(ch, lo + 1, hi); }
+            if (button(X + 132, ry, 36, 18, "-12", 0)) { begin_edit(); set_range(ch, lo - 12, hi); }
+            hint(X + 22, ry, 150, 18, "Lowest key shown in this lane (-12 = down an octave)");
+        }
+
+        int kx = X + headW + 6;
+        for (int r = 0; r < rows; r++) {
+            int k = hi - r, y = ly + r * kh;
+            int hv = hit(kx, y, kbW, kh);
+            COLORREF kc = is_black(k) ? RGB(30, 32, 36) : RGB(225, 228, 234);
+            if (hv) kc = cc;
+            fill(kx, y, kbW, kh - 1, kc);
+            if (hv && in.lp && !consumed && y >= gy) { consumed = 1; preview(c, k, 100); }
+        }
+
+        clip(gx, (ly > gy ? ly : gy), gw, lh);
+        for (int r = 0; r < rows; r++) {
+            int k = hi - r, y = ly + r * kh;
+            fill(gx, y, gw, kh, is_black(k) ? RGB(28, 32, 39) : RGB(36, 41, 50));
+            if (k % 12 == 0) line(gx, y + kh - 1, gx + gw, y + kh - 1, C_LINE);
+        }
+        for (int t = t0; t <= t1; t += TPS) {
+            if (t % 16 != 0 && pxZoom < 12) continue;
+            int lx = gx + (int)(t * ppt) - pxScrollX;
+            line(lx, ly, lx, ly + lh, t % TPB == 0 ? RGB(90, 100, 120) : t % 16 == 0 ? RGB(60, 68, 82) : RGB(44, 50, 60));
+        }
+        if (endx < gx + gw) fill(endx, ly, gx + gw - endx, lh, RGB(16, 18, 22));
+        Note *ns = PN(K, c);
+        int above = 0, below = 0;
+        for (int i = 0; i < PC(K, c); i++) {
+            Note *n = &ns[i];
+            if (n->key > hi) { above++; continue; }
+            if (n->key < lo) { below++; continue; }
+            int nx = gx + (int)(n->start * ppt) - pxScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
+            if (nx > gx + gw || nx + nw < gx) continue;
+            int ny = ly + (hi - n->key) * kh;
+            COLORREF col = mixc(cc, C_BG, 0.35f - n->vel / 127.0f * 0.35f);
+            rrect(nx, ny, nw, kh, 3, col, (pxCh == c && pxNote == i && pxMode) ? C_WHITE : mixc(col, C_BG, 0.5f));
+        }
+        if (playing && !songmode) { int phx = gx + (int)(uiTick * ppt) - pxScrollX; line(phx, ly, phx, ly + lh, C_WARN); }
+        clip(X + 1, gy, Wd - 2, gh);
+        char mk[24];
+        if (above) { snprintf(mk, sizeof(mk), "%d above", above); text(gx + gw - textw(mk, fSmall) - 6, ly + 1, mk, C_WARN, fSmall); }
+        if (below) { snprintf(mk, sizeof(mk), "%d below", below); text(gx + gw - textw(mk, fSmall) - 6, ly + lh - 14, mk, C_WARN, fSmall); }
+    }
+    unclip();
+
+    fill(gx, gy - rulerH, gw, rulerH, C_PANEL2);
+    clip(gx, gy - rulerH, gw, rulerH);
+    int b0 = (int)(pxScrollX / ppt / TPB), b1 = (int)((pxScrollX + gw) / ppt / TPB) + 1;
+    if (b1 > pt->bars) b1 = pt->bars;
+    for (int b = b0; b < b1; b++) {
+        int lx = gx + (int)((double)b * TPB * ppt) - pxScrollX;
+        char bb[8]; snprintf(bb, sizeof(bb), "%d", b + 1);
+        line(lx, gy - rulerH, lx, gy, C_DIM);
+        text(lx + 4, gy - rulerH + 2, bb, C_TEXT, fSmall);
+    }
+    if (playing && !songmode) { int phx = gx + (int)(uiTick * ppt) - pxScrollX; tri(phx - 5, gy - 8, phx + 5, gy - 8, phx, gy, C_WARN); }
+    unclip();
+
+    double mt = (in.mx - gx + pxScrollX) / ppt;
+    if (!consumed && hit(gx, gy, gw, gh) && active == 0) {
+        for (int c = 0; c < P.nch; c++) {
+            if (laneY[c] < -50000) continue;
+            int lo = laneLo[c], hi = laneHi[c], kh = laneKH[c], ly = laneY[c];
+            int lh = (hi - lo + 1) * kh;
+            if (in.my < ly || in.my >= ly + lh) continue;
+            int mk = hi - (in.my - ly) / kh;
+            Note *ns = PN(K, c);
+            int found = -1, edge = 0;
+            for (int i = PC(K, c) - 1; i >= 0; i--) {
+                Note *n = &ns[i];
+                if (n->key != mk) continue;
+                int nx = gx + (int)(n->start * ppt) - pxScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
+                if (in.mx >= nx && in.mx < nx + nw) { found = i; edge = in.mx > nx + nw - 7; break; }
+            }
+            if (found >= 0) SetCursor(LoadCursor(NULL, edge ? IDC_SIZEWE : IDC_SIZEALL));
+            snprintf(status, sizeof(status), "%s  %s%d   Left: draw / move   Drag edge or double-click + drag: stretch   Right: delete   Middle: pan",
+                     P.ch[c].name, NOTE_NAMES[mk % 12], mk / 12);
+            if (in.lp) {
+                consumed = 1; begin_edit(); selch = c; pxCh = c;
+                if (found >= 0) {
+                    pxNote = found;
+                    if (edge || in.dbl) { pxMode = 2; pxPrevKey = -1; }
+                    else { pxMode = 1; pxGrab = mt - ns[found].start; pxPrevKey = ns[found].key; preview_hold(c, ns[found].key, ns[found].vel); }
+                } else if (mt >= 0 && mt < plen) {
+                    int st = (int)(floor(mt / snapT) * snapT);
+                    int idx = note_add(K, c, st, lastLen, mk, 100);
+                    if (idx >= 0) { pxNote = idx; pxMode = 1; pxGrab = mt - st; pxPrevKey = mk; preview_hold(c, mk, 100); }
+                }
+                active = 81;
+            }
+            if (in.rp) { consumed = 1; begin_edit(); active = 82; pxCh = c; }
+            break;
+        }
+    }
+    if (active == 82 && in.r && pxCh >= 0 && laneY[pxCh] > -50000) {
+        int c = pxCh, kh = laneKH[c], ly = laneY[c], hi = laneHi[c];
+        int mk = hi - (in.my - ly) / kh;
+        for (int i = PC(K, c) - 1; i >= 0; i--) {
+            Note *n = &PN(K, c)[i];
+            int nx = gx + (int)(n->start * ppt) - pxScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
+            if (n->key == mk && in.mx >= nx && in.mx < nx + nw) { note_remove(&P, K, c, i); break; }
+        }
+    }
+    if (active == 81 && in.l && pxCh >= 0 && pxCh < P.nch && pxNote >= 0 && pxNote < PC(K, pxCh) && laneY[pxCh] > -50000) {
+        int c = pxCh;
+        Note *n = &PN(K, c)[pxNote];
+        int lo = laneLo[c], hi = laneHi[c];
+        int mk = hi - (int)floor((in.my - laneY[c]) / (double)laneKH[c]);
+        if (mk < lo) mk = lo;
+        if (mk > hi) mk = hi;
+        if (pxMode == 1) {
+            double ns = floor((mt - pxGrab) / snapT + 0.5) * snapT;
+            if (ns < 0) ns = 0;
+            if (ns > plen - 1) ns = plen - 1;
+            n->start = (uint32_t)ns;
+            if (mk != n->key) { preview_off(c, pxPrevKey); n->key = mk; pxPrevKey = mk; preview_hold(c, mk, n->vel); }
+        } else if (pxMode == 2) {
+            double ne = floor(mt / snapT + 0.5) * snapT;
+            int nl = (int)(ne - n->start);
+            if (nl < snapT) nl = snapT;
+            n->len = nl;
+            lastLen = nl;
+        }
+    }
+    if (active == 81 && !in.l) {
+        if (pxMode == 1 && pxCh >= 0 && pxNote >= 0 && pxNote < PC(K, pxCh)) lastLen = PN(K, pxCh)[pxNote].len;
+        if (pxPrevKey >= 0 && pxCh >= 0) preview_off(pxCh, pxPrevKey);
+        pxMode = 0; pxNote = -1; pxPrevKey = -1;
+    }
+}
+
 // playlist
 static float plZoom = 70;
 static int plScrollX = 0, plScrollY = 0;
@@ -1517,12 +1786,13 @@ static void header(void) {
         hint(tabsX, y + 4, 58, 28, "Go back to where you just were (Backspace / mouse back button)");
         tabsX += 66;
     }
-    static const char *tabs[] = {"Rack", "Piano Roll", "Playlist", "Mixer"};
-    static const char *tabHints[] = {"Channel Rack (F6)", "Piano Roll (F7)", "Playlist (F5)", "Mixer (F9)"};
+    static const char *tabs[] = {"Rack", "Piano Roll", "Pixie", "Playlist", "Mixer"};
+    static const char *tabHints[] = {"Channel Rack (F6)", "Piano Roll (F7)", "Pixie - multi-sound piano roll (F8)", "Playlist (F5)", "Mixer (F9)"};
+    static const int tabView[] = {0, 1, 4, 2, 3};
     int tx = tabsX;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         int w = textw(tabs[i], fNorm) + 22;
-        if (button(tx, y + 4, w, 28, tabs[i], view == i)) view = i;
+        if (button(tx, y + 4, w, 28, tabs[i], view == tabView[i])) view = tabView[i];
         hint(tx, y + 4, w, 28, tabHints[i]);
         tx += w + 6;
     }
@@ -1552,6 +1822,7 @@ static void handle_keys(void) {
     if (in.kp[VK_F6]) view = 0;
     if (in.kp[VK_F7]) view = 1;
     if (in.kp[VK_F9]) view = 3;
+    if (in.kp[VK_F8]) view = 4;
     if (ctrl()) {
         if (in.kp['Z']) { if (shift()) do_redo(); else do_undo(); }
         if (in.kp['Y']) do_redo();
@@ -1597,6 +1868,7 @@ static void frame(void) {
     case 1: view_piano(X, top, Wd, Hd); break;
     case 2: view_playlist(X, top, Wd, Hd); break;
     case 3: view_mixer(X, top, Wd, Hd); break;
+    case 4: view_pixie(X, top, Wd, Hd); break;
     }
     header();
 
