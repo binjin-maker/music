@@ -861,7 +861,8 @@ static int add_sampler(int slot, const char *name) {
     c->type = IT_SAMPLE;
     snprintf(c->name, 24, "%s", name);
     c->spare[3] = (float)(slot + 1);
-    c->spare[4] = 0;
+    c->spare[4] = P.smp[slot].frames > 2 * SR ? 1.0f : 0.0f;
+    c->spare[5] = 1;
     c->tune = 0.5f; c->vol = 0.8f;
     return n;
 }
@@ -1246,10 +1247,10 @@ static void inst_panel(int X, int Y, int Wd, int Hd) {
         if (c->tune != before) c->tune = 0.5f + roundf((c->tune - 0.5f) * 48) / 48.0f;
         char pb[24]; snprintf(pb, sizeof(pb), "%+d st", (int)roundf((c->tune - 0.5f) * 48));
         textc(kx - 30, y + 52, 60, 14, pb, C_ACC, fSmall);
-        if (button(X + 90, y + 6, 76, 26, "One-shot", c->spare[4] < 0.5f)) { begin_edit(); c->spare[4] = 0; }
-        hint(X + 90, y + 6, 76, 26, "Plays the whole sample every hit");
-        if (button(X + 170, y + 6, 60, 26, "Hold", c->spare[4] >= 0.5f)) { begin_edit(); c->spare[4] = 1; }
-        hint(X + 170, y + 6, 60, 26, "Stops when the note ends - note length = how much plays");
+        if (button(X + 90, y + 6, 76, 26, "One-shot", c->spare[4] < 0.5f)) { begin_edit(); c->spare[4] = 0; c->spare[5] = 1; }
+        hint(X + 90, y + 6, 76, 26, "Plays the whole sample every hit (good for drum hits)");
+        if (button(X + 170, y + 6, 60, 26, "Hold", c->spare[4] >= 0.5f)) { begin_edit(); c->spare[4] = 1; c->spare[5] = 1; }
+        hint(X + 170, y + 6, 60, 26, "Stops when the note ends - stretch the note to play more (good for long sounds)");
         if (button(X + Wd - 90, y + 6, 76, 26, "Audition", 0)) preview(selch, 60, 110);
         if (slot >= 0 && slot < MAXSMP && button(X + Wd - 90, y + 36, 76, 26, "Edit", 0)) ne_open(slot, -1, -1);
         hint(X + Wd - 90, y + 36, 76, 26, "Open this sound in the Note Editor");
@@ -3174,6 +3175,14 @@ static void frame(void) {
 
     if (dropPending) { dropPending = 0; import_file(dropPath); }
     sync_samples();
+    for (int c = 0; c < P.nch; c++) {
+        Channel *ch = &P.ch[c];
+        if (ch->type == IT_SAMPLE && ch->spare[5] < 0.5f) {
+            int sl = (int)ch->spare[3] - 1;
+            ch->spare[4] = (sl >= 0 && sl < MAXSMP && P.smp[sl].frames > 2 * SR) ? 1.0f : 0.0f;
+            ch->spare[5] = 1;
+        }
+    }
     handle_keys();
     goBack = 0;
     int svLp = in.lp, svRp = in.rp, svMp = in.mp; float svW = in.wheel;
@@ -3218,11 +3227,21 @@ static void frame(void) {
     if (cmdPlay == 1) { if (cmdSeek >= 0) eng->tick = cmdSeek; eng->playing = 1; }
     else if (cmdPlay == 3) {
         eng->playing = 0;
-        for (int i = 0; i < MAXVOICES; i++) if (eng->v[i].active && eng->v[i].len > eng->v[i].age) eng->v[i].len = eng->v[i].age;
+        for (int i = 0; i < MAXVOICES; i++) {
+            Voice *v = &eng->v[i];
+            if (!v->active) continue;
+            if (v->len > v->age) v->len = v->age;
+            if (v->ch < P.nch && P.ch[v->ch].type == IT_SAMPLE) v->stage = 9;
+        }
     }
     else if (cmdPlay == 2) {
         eng->playing = 0; eng->tick = 0;
-        for (int i = 0; i < MAXVOICES; i++) if (eng->v[i].active && eng->v[i].len > eng->v[i].age) eng->v[i].len = eng->v[i].age;
+        for (int i = 0; i < MAXVOICES; i++) {
+            Voice *v = &eng->v[i];
+            if (!v->active) continue;
+            if (v->len > v->age) v->len = v->age;
+            if (v->ch < P.nch && P.ch[v->ch].type == IT_SAMPLE) v->stage = 9;
+        }
     }
     if (cmdSeek >= 0 && cmdPlay != 2) eng->tick = cmdSeek;
     cmdPlay = 0; cmdSeek = -1;
