@@ -60,6 +60,10 @@ static Project P;
 static Project *EP;
 static Engine *eng;
 static int view = 0, curpat = 0, selch = 0, songmode = 0;
+typedef struct { int view, pat, ch; } Loc;
+static Loc hist[64];
+static int nhist = 0, goBack = 0;
+static Loc lastLoc = {-1, 0, 0};
 static int playing = 0;
 static double uiTick = 0;
 static float peaks[NMIX][2];
@@ -1280,6 +1284,25 @@ static void view_mixer(int X, int Y, int Wd, int Hd) {
     }
 }
 
+static void go_back(void) {
+    if (!nhist) { setToast("Nothing to go back to"); return; }
+    Loc l = hist[--nhist];
+    view = l.view; curpat = l.pat; selch = l.ch;
+    if (curpat >= P.npat) curpat = P.npat - 1;
+    if (selch >= P.nch) selch = P.nch - 1;
+    if (selch < 0) selch = 0;
+    lastLoc = (Loc){view, curpat, selch};
+}
+
+static void track_history(void) {
+    Loc cur = {view, curpat, selch};
+    if (lastLoc.view < 0) { lastLoc = cur; return; }
+    if (cur.view == lastLoc.view && cur.pat == lastLoc.pat && cur.ch == lastLoc.ch) return;
+    if (nhist == 64) { memmove(hist, hist + 1, sizeof(Loc) * 63); nhist--; }
+    hist[nhist++] = lastLoc;
+    lastLoc = cur;
+}
+
 // ---------- frame ----------
 static int tabsX;
 
@@ -1385,6 +1408,16 @@ static void header(void) {
     hint(x + 222, y + 4, 30, 28, "New pattern");
 
     tabsX = x + 262;
+    {
+        int bhv2 = hit(tabsX, y + 4, 58, 28);
+        rrect(tabsX, y + 4, 58, 28, 8, bhv2 && nhist ? C_PANEL3 : C_PANEL2, nhist ? (bhv2 ? C_ACC : C_LINE) : RGB(44, 49, 59));
+        COLORREF bc = nhist ? C_TEXT : RGB(80, 88, 100);
+        tri(tabsX + 10, y + 18, tabsX + 18, y + 12, tabsX + 18, y + 24, bc);
+        text(tabsX + 22, y + 10, "Back", bc, fNorm);
+        if (bhv2 && in.lp && !consumed) { consumed = 1; go_back(); }
+        hint(tabsX, y + 4, 58, 28, "Go back to where you just were (Backspace / mouse back button)");
+        tabsX += 66;
+    }
     static const char *tabs[] = {"Rack", "Piano Roll", "Playlist", "Mixer"};
     static const char *tabHints[] = {"Channel Rack (F6)", "Piano Roll (F7)", "Playlist (F5)", "Mixer (F9)"};
     int tx = tabsX;
@@ -1414,6 +1447,7 @@ static void handle_keys(void) {
         return;
     }
     if (in.kp[VK_SPACE]) cmdPlay = playing ? 2 : 1;
+    if (in.kp[VK_BACK] || goBack) go_back();
     if (in.kp[VK_F5]) view = 2;
     if (in.kp[VK_F6]) view = 0;
     if (in.kp[VK_F7]) view = 1;
@@ -1453,6 +1487,7 @@ static void frame(void) {
     if (selch < 0) selch = 0;
 
     handle_keys();
+    goBack = 0;
 
     fill(0, 0, W, H, C_BG);
     int top = 92, bottom = H - 26;
@@ -1477,6 +1512,8 @@ static void frame(void) {
 
     if (!in.l && !in.r) { gestureUndo = 0; if (active != 60) active = 0; }
     if (active == 60 && !in.l) active = 0;
+
+    track_history();
 
     // sync with engine
     EnterCriticalSection(&cs);
@@ -1525,6 +1562,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP: ReleaseCapture(); in.l = 0; in.lr = 1; return 0;
     case WM_RBUTTONDOWN: SetCapture(h); in.r = 1; in.rp = 1; return 0;
     case WM_RBUTTONUP: ReleaseCapture(); in.r = 0; in.rr = 1; return 0;
+    case WM_XBUTTONDOWN:
+        if (GET_XBUTTON_WPARAM(wp) == XBUTTON1) goBack = 1;
+        return TRUE;
     case WM_MOUSEWHEEL: in.wheel += GET_WHEEL_DELTA_WPARAM(wp) / 120.0f; return 0;
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
         if (wp < 256) { if (!(lp & (1 << 30))) in.kp[wp] = 1; in.key[wp] = 1; }

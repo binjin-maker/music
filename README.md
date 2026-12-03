@@ -37,6 +37,7 @@ Synths: Bass, Lead, Pad, Pluck, Keys, Supersaw, Sub. The subtractive synth has s
 - **Space**: play/stop
 - **Z-M / Q-P**: play the selected instrument like a piano. **[ ]** changes octave.
 - **Up/Down**: change pattern
+- **Backspace / mouse back button / Back button**: return to the last view, pattern and channel you were on
 - **Ctrl+Z / Ctrl+Y**: undo/redo
 - **Ctrl+S**: save (Ctrl+Shift+S: save as)
 - **Ctrl+O**: open
