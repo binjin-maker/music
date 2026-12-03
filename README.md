@@ -36,7 +36,7 @@ Click **Import Audio** or drag a file onto the window. It handles WAV, MP3, M4A/
 
 - **As Sound**: a sampler instrument in the Channel Rack. Place it with steps, the Piano Roll or Pixie, and the pitch follows the keys. It has a Pitch knob and **One-shot** (always plays the whole sample) or **Hold** (stops when the note ends).
 - **As Track**: the whole audio file as a waveform clip in the Playlist, playing with the rest of your song (SONG mode). Track clips can be edited:
-  - **Alt+click** a clip to cut it at that spot. Drag either edge to trim. Drag the body to move it (snaps to steps; hold Shift for fine).
+  - **Alt+click** a clip to cut it at that spot, or park the playhead and press **K**. Drag either edge to trim. Drag the body to move it (snaps to steps; hold Shift for fine).
   - Click a clip to open its controls: **Gain, Fade In, Fade Out, Pitch** (±24 semitones, changes speed), **Reverse**, **Split at playhead**, **Duplicate**, **Delete**.
   - **Make Sound** turns any slice into a sampler instrument, so you can play chops with notes.
 
@@ -71,7 +71,9 @@ Synths: Bass, Lead, Pad, Pluck, Keys, Supersaw, Sub. The subtractive synth has s
 
 ## Keys
 
-- **Space**: play/stop
+- **Space**: play / pause (keeps your position; the ■ button rewinds to the start)
+- Click or drag any ruler (Piano Roll, Pixie, Playlist) to move the playhead
+- **K** (Playlist): cut track clips at the playhead (just the selected clip if one is selected)
 - **Z-M / Q-P**: play the selected instrument like a piano. **[ ]** changes octave.
 - **Up/Down**: change pattern
 - **Backspace / mouse back button / Back button**: return to the last view, pattern and channel you were on

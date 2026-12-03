@@ -1336,7 +1336,7 @@ static void view_rack(int X, int Y, int Wd, int Hd) {
     if (rackScroll < 0) rackScroll = 0;
     clip(X + 1, top, gw - 2, avail);
     int playStep = -1;
-    if (playing && !songmode) playStep = (int)(uiTick / TPS);
+    if (!songmode && (playing || uiTick > 0)) playStep = (int)(uiTick / TPS);
     for (int c = 0; c < P.nch; c++) {
         Channel *ch = &P.ch[c];
         int y = top + c * (rowH + gap) - rackScroll;
@@ -2096,7 +2096,7 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
             text(nx + 4, ny, nb, RGB(15, 18, 22), fSmall);
         }
     }
-    if (playing && !songmode) {
+    if (!songmode) {
         int px = gx + (int)(uiTick * ppt) - prScrollX;
         line(px, gy, px, gy + gh, C_WARN);
     }
@@ -2113,8 +2113,18 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
         line(lx, gy - rulerH, lx, gy, C_DIM);
         text(lx + 4, gy - rulerH + 2, bb, C_TEXT, fSmall);
     }
-    if (playing && !songmode) { int px = gx + (int)(uiTick * ppt) - prScrollX; tri(px - 5, gy - 8, px + 5, gy - 8, px, gy, C_WARN); }
+    if (!songmode) { int px = gx + (int)(uiTick * ppt) - prScrollX; tri(px - 5, gy - 8, px + 5, gy - 8, px, gy, C_WARN); }
     unclip();
+    if (hit(gx, gy - rulerH, gw, rulerH)) {
+        snprintf(status, sizeof(status), "Click / drag the ruler to move the playhead");
+        if (in.lp && !consumed) { consumed = 1; active = 95; }
+    }
+    if (active == 95 && in.l) {
+        double t = floor((in.mx - gx + prScrollX) / ppt / snapT + 0.5) * snapT;
+        if (t < 0) t = 0;
+        if (t > plen - 1) t = plen - 1;
+        songmode = 0; cmdSeek = t; uiTick = t;
+    }
 
     // keyboard
     clip(X + 2, gy, keyW, gh);
@@ -2441,7 +2451,7 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
             if (n->pad0) col = mixc(col, C_WHITE, 0.45f);
             rrect(nx, ny, nw, kh, 3, col, (n->pad0 || (pxCh == c && pxNote == i && pxMode)) ? C_WHITE : mixc(col, C_BG, 0.5f));
         }
-        if (playing && !songmode) { int phx = gx + (int)(uiTick * ppt) - prScrollX; line(phx, ly, phx, ly + lh, C_WARN); }
+        if (!songmode) { int phx = gx + (int)(uiTick * ppt) - prScrollX; line(phx, ly, phx, ly + lh, C_WARN); }
         clip(X + 1, gy, Wd - 2, gh);
         char mk[24];
         if (above || below) {
@@ -2467,8 +2477,18 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
         line(lx, gy - rulerH, lx, gy, C_DIM);
         text(lx + 4, gy - rulerH + 2, bb, C_TEXT, fSmall);
     }
-    if (playing && !songmode) { int phx = gx + (int)(uiTick * ppt) - prScrollX; tri(phx - 5, gy - 8, phx + 5, gy - 8, phx, gy, C_WARN); }
+    if (!songmode) { int phx = gx + (int)(uiTick * ppt) - prScrollX; tri(phx - 5, gy - 8, phx + 5, gy - 8, phx, gy, C_WARN); }
     unclip();
+    if (hit(gx, gy - rulerH, gw, rulerH)) {
+        snprintf(status, sizeof(status), "Click / drag the ruler to move the playhead");
+        if (in.lp && !consumed) { consumed = 1; active = 96; }
+    }
+    if (active == 96 && in.l) {
+        double t = floor((in.mx - gx + prScrollX) / ppt / snapT + 0.5) * snapT;
+        if (t < 0) t = 0;
+        if (t > plen - 1) t = plen - 1;
+        songmode = 0; cmdSeek = t; uiTick = t;
+    }
 
     double mt = (in.mx - gx + prScrollX) / ppt;
     if (!consumed && hit(gx, gy, gw, gh) && active == 0) {
@@ -2707,7 +2727,7 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
         int ex = gx + (int)(slen / (double)TPB * plZoom) - plScrollX;
         line(ex, gy, ex, gy + gh, C_HOT);
     }
-    if (playing && songmode) {
+    if (songmode) {
         int phx = gx + (int)(uiTick / TPB * plZoom) - plScrollX;
         line(phx, gy, phx, gy + gh, C_WARN);
     }
@@ -2724,15 +2744,14 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
     if (songmode) { int phx = gx + (int)(uiTick / TPB * plZoom) - plScrollX; tri(phx - 6, gy - 10, phx + 6, gy - 10, phx, gy, C_WARN); }
     unclip();
     if (hit(gx, gy - rulerH, gw, rulerH)) {
-        snprintf(status, sizeof(status), "Click the timeline to jump there (switches to SONG mode)");
-        if (in.lp && !consumed) {
-            consumed = 1;
-            double b = floor((in.mx - gx + plScrollX) / plZoom);
-            if (b < 0) b = 0;
-            songmode = 1;
-            cmdSeek = b * TPB;
-            uiTick = cmdSeek;
-        }
+        snprintf(status, sizeof(status), "Click / drag the timeline to move the playhead (snaps to beats, Shift = steps)");
+        if (in.lp && !consumed) { consumed = 1; active = 97; }
+    }
+    if (active == 97 && in.l) {
+        int sn = shift() ? TPS : 16;
+        double t = floor((in.mx - gx + plScrollX) / plZoom * TPB / sn + 0.5) * sn;
+        if (t < 0) t = 0;
+        songmode = 1; cmdSeek = t; uiTick = t;
     }
 
     double mb = (in.mx - gx + plScrollX) / plZoom;
@@ -2872,7 +2891,7 @@ plDone:
         x += 90;
         if (button(x, by + 14, 64, 26, "Delete", 0)) { begin_edit(); P.aclips[aSel] = P.aclips[--P.naclips]; aSel = -1; }
         else if (button(x + 70, by + 14, 54, 26, "Edit", 0)) ne_open(a->smp, a->srcOff, a->srcOff + a->len);
-        textl(kx + 220, by + 44, pw - 16 - (kx + 220 - bx) - 10, 22, "Alt+click a clip to cut it   Drag edges to trim   Shift while dragging = fine", C_DIM, fSmall);
+        textl(kx + 220, by + 44, pw - 16 - (kx + 220 - bx) - 10, 22, "Alt+click a clip to cut it   K: cut at playhead   Drag edges to trim   Shift while dragging = fine", C_DIM, fSmall);
     }
 }
 
@@ -2997,13 +3016,13 @@ static void header(void) {
     int phv = hit(14, y, 46, 36);
     rrect(14, y, 46, 36, 10, phv ? C_PANEL3 : C_PANEL2, playing ? C_OK : C_LINE);
     playIcon(14, y, 46, 36, playing);
-    if (phv && in.lp && !consumed) { consumed = 1; cmdPlay = playing ? 2 : 1; }
-    hint(14, y, 46, 36, "Play / stop (Space)");
+    if (phv && in.lp && !consumed) { consumed = 1; cmdPlay = playing ? 3 : 1; }
+    hint(14, y, 46, 36, "Play / pause - keeps your position (Space)");
     int shv = hit(66, y, 40, 36);
     rrect(66, y, 40, 36, 10, shv ? C_PANEL3 : C_PANEL2, C_LINE);
     fill(80, y + 12, 12, 12, C_HOT);
     if (shv && in.lp && !consumed) { consumed = 1; cmdPlay = 2; }
-    hint(66, y, 40, 36, "Stop and rewind");
+    hint(66, y, 40, 36, "Stop and rewind to the start");
     if (button(118, y + 4, 54, 28, "PAT", !songmode)) { songmode = 0; cmdSeek = 0; }
     if (button(174, y + 4, 60, 28, "SONG", songmode)) { songmode = 1; cmdSeek = 0; }
     hint(118, y + 4, 116, 28, "PAT plays the current pattern on loop, SONG plays the playlist");
@@ -3090,7 +3109,7 @@ static void handle_keys(void) {
         }
         return;
     }
-    if (in.kp[VK_SPACE]) cmdPlay = playing ? 2 : 1;
+    if (in.kp[VK_SPACE]) cmdPlay = playing ? 3 : 1;
     if (in.kp[VK_BACK] || goBack) go_back();
     if (in.kp[VK_F5]) view = 2;
     if (in.kp[VK_F6]) view = 0;
@@ -3119,6 +3138,15 @@ static void handle_keys(void) {
     }
     if ((view == 1 || view == 4) && in.kp[VK_DELETE]) sel_delete();
     if ((view == 1 || view == 4) && in.kp[VK_ESCAPE]) sel_clear();
+    if (view == 2 && in.kp['K']) {
+        int did = 0;
+        push_undo();
+        for (int i = P.naclips - 1; i >= 0; i--) {
+            AudioClip *a = &P.aclips[i];
+            if ((aSel < 0 || i == aSel) && uiTick > a->start && uiTick < a->start + aclip_ticks(&P, a)) { aclip_split(i, uiTick); did = 1; }
+        }
+        setToast(did ? "Cut at the playhead" : "Put the playhead over a track clip first");
+    }
     if (in.kp[VK_UP]) curpat = (curpat + P.npat - 1) % P.npat;
     if (in.kp[VK_DOWN]) curpat = (curpat + 1) % P.npat;
     if (in.kp[VK_OEM_4] && kbOct > -3) kbOct--;
@@ -3187,7 +3215,11 @@ static void frame(void) {
     if (eng->songmode != songmode || eng->curpat != curpat) {
         eng->songmode = songmode; eng->curpat = curpat;
     }
-    if (cmdPlay == 1) { if (cmdSeek >= 0) eng->tick = cmdSeek; else eng->tick = songmode ? eng->tick : 0; eng->playing = 1; }
+    if (cmdPlay == 1) { if (cmdSeek >= 0) eng->tick = cmdSeek; eng->playing = 1; }
+    else if (cmdPlay == 3) {
+        eng->playing = 0;
+        for (int i = 0; i < MAXVOICES; i++) if (eng->v[i].active && eng->v[i].len > eng->v[i].age) eng->v[i].len = eng->v[i].age;
+    }
     else if (cmdPlay == 2) {
         eng->playing = 0; eng->tick = 0;
         for (int i = 0; i < MAXVOICES; i++) if (eng->v[i].active && eng->v[i].len > eng->v[i].age) eng->v[i].len = eng->v[i].age;
