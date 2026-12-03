@@ -625,6 +625,15 @@ void engine_render(Engine *e, float *out, int frames) {
                 }
             }
         }
+        if (e->pvOn && e->pvData) {
+            for (int i = 0; i < n; i++) {
+                int j = (int)e->pvPos;
+                if (j >= e->pvEnd || j >= e->pvFrames) { e->pvOn = 0; break; }
+                bufL[0][i] += e->pvData[2 * j] / 32768.0f;
+                bufR[0][i] += e->pvData[2 * j + 1] / 32768.0f;
+                e->pvPos += 1;
+            }
+        }
         int anySolo = 0;
         for (int m = 1; m < NMIX; m++) if (p->mix[m].solo) anySolo = 1;
         float revIn[BLK] = {0};

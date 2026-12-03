@@ -42,6 +42,15 @@ Click **Import Audio** or drag a file onto the window. It handles WAV, MP3, M4A/
 
 Saved `.pulse` files include their audio, so projects are self-contained.
 
+## Note Editor (F3)
+
+A waveform editor for any imported sound or track. Open it from the **Note Editor** button, a sampler's **Edit** button, or a track clip's **Edit** button (which preselects that clip's region).
+
+- Drag to select. Ctrl+wheel zooms, wheel or middle-drag scrolls. **Play sel**, **Play all** and **Stop** let you listen.
+- Edits apply to the selection, or to the whole sound if nothing is selected: **Cut** (Delete key), **Crop**, **Silence**, **Reverse**, **Normalize**, **Fade In / Out**, **±3 dB**, **Pitch ±1 / ±12** semitones, **Repeat**.
+- **New Sound** turns the selection into a new sampler instrument. **To Library** saves it for later.
+- Edits change that sound everywhere it's used. Ctrl+Z undoes them.
+
 ## Library (F4)
 
 Everything you import is saved to the **Library** automatically and stays there across all projects. You can also save note clips: select notes in the Piano Roll or Pixie and press **Ctrl+L** (or the "Save sel" button). From the Library you can drop any audio back in as a Sound or a Track, or paste a note clip into the current pattern. Click a name to rename it. Everything lives in `%APPDATA%\Pulse`.

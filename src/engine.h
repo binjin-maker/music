@@ -112,6 +112,9 @@ typedef struct {
     float metroEnv, metroF; double metroPh;
     const short *sdata[MAXSMP];
     int sframes[MAXSMP];
+    const short *pvData;
+    int pvFrames, pvEnd, pvOn;
+    double pvPos;
     uint32_t rng;
 } Engine;
 

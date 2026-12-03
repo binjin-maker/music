@@ -407,6 +407,7 @@ static void new_project(void) {
     setToast("New project");
 }
 
+static void ne_open(int slot, int a, int b);
 // ---------- file io ----------
 typedef struct { char file[48]; short *data; int frames; float *pmin, *pmax; int npk; } SCache;
 static SCache scache[MAXSMP];
@@ -620,6 +621,7 @@ static void cache_put(int s, const char *file, short *d, int frames) {
         }
     }
     EnterCriticalSection(&cs);
+    if (eng->pvData == old && old) { eng->pvOn = 0; eng->pvData = NULL; }
     scache[s] = nc;
     eng->sdata[s] = d; eng->sframes[s] = d ? frames : 0;
     LeaveCriticalSection(&cs);
@@ -1249,6 +1251,8 @@ static void inst_panel(int X, int Y, int Wd, int Hd) {
         if (button(X + 170, y + 6, 60, 26, "Hold", c->spare[4] >= 0.5f)) { begin_edit(); c->spare[4] = 1; }
         hint(X + 170, y + 6, 60, 26, "Stops when the note ends - note length = how much plays");
         if (button(X + Wd - 90, y + 6, 76, 26, "Audition", 0)) preview(selch, 60, 110);
+        if (slot >= 0 && slot < MAXSMP && button(X + Wd - 90, y + 36, 76, 26, "Edit", 0)) ne_open(slot, -1, -1);
+        hint(X + Wd - 90, y + 36, 76, 26, "Open this sound in the Note Editor");
         y += 70;
     } else {
         text(X + 14, y, "DRUM", C_DIM, fSmall);
@@ -1705,6 +1709,282 @@ static void view_library(int X, int Y, int Wd, int Hd) {
         }
         unclip();
     }
+}
+
+
+// ---------- note editor (sample editor) ----------
+static int neSlot = -1, selA = -1, selB = -1;
+static double neFpp = 0, neScroll = 0;
+
+static void ne_open(int slot, int a, int b) {
+    neSlot = slot; selA = a; selB = b; neFpp = 0; neScroll = 0; view = 6;
+}
+static void ne_play(int a, int b) {
+    if (neSlot < 0 || !scache[neSlot].data) return;
+    EnterCriticalSection(&cs);
+    eng->pvData = scache[neSlot].data; eng->pvFrames = scache[neSlot].frames;
+    eng->pvPos = a; eng->pvEnd = b; eng->pvOn = 1;
+    LeaveCriticalSection(&cs);
+}
+static void ne_stop(void) { EnterCriticalSection(&cs); eng->pvOn = 0; LeaveCriticalSection(&cs); }
+static void ne_range(int *a, int *b) {
+    int N = scache[neSlot].frames;
+    if (selA >= 0 && selB >= 0 && selA != selB) { *a = selA < selB ? selA : selB; *b = selA < selB ? selB : selA; }
+    else { *a = 0; *b = N; }
+    if (*a < 0) *a = 0;
+    if (*b > N) *b = N;
+}
+static void ne_commit(short *d, int n, int na, int nb) {
+    int s = neSlot;
+    if (n < 2) { free(d); setToast("That would leave the sound empty"); return; }
+    push_undo();
+    char file[48];
+    snprintf(file, sizeof(file), "s%08lx%04x%02d.pcm", (unsigned long)GetTickCount(), (unsigned)(rand() & 0xFFFF), s);
+    if (!save_pcm(file, d, n)) { free(d); setToast("Couldn't write sample"); return; }
+    snprintf(P.smp[s].file, 48, "%s", file);
+    P.smp[s].frames = n;
+    cache_put(s, file, d, n);
+    for (int i = 0; i < P.naclips; i++) {
+        AudioClip *a = &P.aclips[i];
+        if (a->smp != s) continue;
+        if (a->srcOff >= n) { a->srcOff = 0; a->len = n; }
+        if (a->srcOff + a->len > n) a->len = n - a->srcOff;
+    }
+    selA = na; selB = nb;
+}
+enum { NE_CUT, NE_CROP, NE_SILENCE, NE_REVERSE, NE_NORM, NE_FADEIN, NE_FADEOUT, NE_GAIN, NE_PITCH, NE_REPEAT };
+static void ne_apply(int op, double arg) {
+    if (neSlot < 0 || !scache[neSlot].data) return;
+    ne_stop();
+    SCache *sc = &scache[neSlot];
+    int N = sc->frames, a, b;
+    ne_range(&a, &b);
+    int L = b - a;
+    if (L < 1) return;
+    const short *src = sc->data;
+    short *d = NULL;
+    int n = N, na = a, nb = b;
+    switch (op) {
+    case NE_CUT:
+        n = N - L; d = malloc((size_t)(n > 0 ? n : 1) * 4);
+        memcpy(d, src, (size_t)a * 4); memcpy(d + 2 * a, src + 2 * b, (size_t)(N - b) * 4);
+        na = nb = -1;
+        break;
+    case NE_CROP:
+        n = L; d = malloc((size_t)n * 4); memcpy(d, src + 2 * a, (size_t)n * 4);
+        na = -1; nb = -1;
+        break;
+    case NE_REPEAT:
+        n = N + L; d = malloc((size_t)n * 4);
+        memcpy(d, src, (size_t)b * 4); memcpy(d + 2 * b, src + 2 * a, (size_t)L * 4); memcpy(d + 2 * (b + L), src + 2 * b, (size_t)(N - b) * 4);
+        na = b; nb = b + L;
+        break;
+    case NE_PITCH: {
+        double ratio = pow(2.0, arg / 12.0);
+        int nl = (int)(L / ratio); if (nl < 1) nl = 1;
+        n = N - L + nl; d = malloc((size_t)n * 4);
+        memcpy(d, src, (size_t)a * 4);
+        for (int i = 0; i < nl; i++) {
+            double sp = a + i * ratio; int j = (int)sp; float f = (float)(sp - j);
+            int j2 = j + 1 < b ? j + 1 : j;
+            for (int c = 0; c < 2; c++) d[2 * (a + i) + c] = (short)(src[2 * j + c] * (1 - f) + src[2 * j2 + c] * f);
+        }
+        memcpy(d + 2 * (a + nl), src + 2 * b, (size_t)(N - b) * 4);
+        nb = a + nl;
+        break;
+    }
+    default: {
+        d = malloc((size_t)N * 4); memcpy(d, src, (size_t)N * 4);
+        float peak = 1;
+        if (op == NE_NORM) { peak = 0; for (int i = 2 * a; i < 2 * b; i++) { float v = fabsf((float)d[i]); if (v > peak) peak = v; } if (peak < 1) peak = 1; }
+        for (int i = a; i < b; i++) {
+            float g = 1;
+            float t = (float)(i - a) / L;
+            switch (op) {
+            case NE_SILENCE: g = 0; break;
+            case NE_NORM: g = 32112.0f / peak; break;
+            case NE_FADEIN: g = t; break;
+            case NE_FADEOUT: g = 1 - t; break;
+            case NE_GAIN: g = powf(10.0f, (float)arg / 20.0f); break;
+            }
+            if (op == NE_REVERSE) continue;
+            for (int c = 0; c < 2; c++) {
+                float v = d[2 * i + c] * g;
+                if (v > 32767) v = 32767;
+                if (v < -32768) v = -32768;
+                d[2 * i + c] = (short)v;
+            }
+        }
+        if (op == NE_REVERSE)
+            for (int i = 0; i < L / 2; i++)
+                for (int c = 0; c < 2; c++) { short t = d[2 * (a + i) + c]; d[2 * (a + i) + c] = d[2 * (b - 1 - i) + c]; d[2 * (b - 1 - i) + c] = t; }
+        if (selA < 0 || selA == selB) { na = -1; nb = -1; }
+        break;
+    }
+    }
+    ne_commit(d, n, na, nb);
+}
+static short *ne_copy_sel(int *n) {
+    int a, b; ne_range(&a, &b);
+    *n = b - a;
+    short *d = malloc((size_t)(*n > 0 ? *n : 1) * 4);
+    memcpy(d, scache[neSlot].data + 2 * a, (size_t)*n * 4);
+    return d;
+}
+static void ne_wave(int s, int x, int y, int w, int h, double start, double fpp, COLORREF col) {
+    SCache *sc = &scache[s];
+    int mid = y + h / 2;
+    line(x, mid, x + w, mid, C_LINE);
+    for (int px = 0; px < w; px++) {
+        double f0 = start + px * fpp, f1 = f0 + fpp;
+        if (f0 >= sc->frames) break;
+        if (f1 > sc->frames) f1 = sc->frames;
+        float mn = 0, mx = 0;
+        if (fpp < PKB * 2) {
+            for (int i = (int)f0; i < (int)ceil(f1) && i < sc->frames; i++) {
+                float v = (sc->data[2 * i] + sc->data[2 * i + 1]) / 65536.0f;
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+        } else {
+            for (int bk = (int)(f0 / PKB); bk <= (int)(f1 / PKB) && bk < sc->npk; bk++) {
+                if (sc->pmin[bk] < mn) mn = sc->pmin[bk];
+                if (sc->pmax[bk] > mx) mx = sc->pmax[bk];
+            }
+        }
+        int y0 = mid - (int)(mx * h / 2), y1 = mid - (int)(mn * h / 2);
+        if (y1 <= y0) y1 = y0 + 1;
+        fill(x + px, y0, 1, y1 - y0, col);
+    }
+}
+static void view_noteed(int X, int Y, int Wd, int Hd) {
+    rrect(X, Y, Wd, Hd, 10, C_PANEL, C_LINE);
+    text(X + 14, Y + 10, "NOTE EDITOR", RGB(250, 204, 21), fSmall);
+    int list[MAXSMP], nl = 0;
+    for (int i = 0; i < MAXSMP; i++) if (P.smp[i].file[0] && scache[i].data && slot_used(i)) list[nl++] = i;
+    if (neSlot >= 0 && (neSlot >= MAXSMP || !scache[neSlot].data)) neSlot = -1;
+    if (neSlot < 0 && nl) neSlot = list[0];
+    if (neSlot < 0) {
+        textc(X, Y + 60, Wd, 30, "Import some audio first (Import Audio or drag a file in) - then edit it here", C_DIM, fBold);
+        return;
+    }
+    int cur = 0;
+    for (int i = 0; i < nl; i++) if (list[i] == neSlot) cur = i;
+    SCache *sc = &scache[neSlot];
+    int N = sc->frames;
+    if (button(X + 110, Y + 5, 26, 24, "<", 0) && nl) { neSlot = list[(cur + nl - 1) % nl]; selA = selB = -1; neFpp = 0; }
+    rrect(X + 140, Y + 5, 220, 24, 6, C_PANEL2, RGB(250, 204, 21));
+    textc(X + 140, Y + 5, 220, 24, P.smp[neSlot].name, C_TEXT, fBold);
+    if (button(X + 364, Y + 5, 26, 24, ">", 0) && nl) { neSlot = list[(cur + 1) % nl]; selA = selB = -1; neFpp = 0; }
+    int a, b; ne_range(&a, &b);
+    char inf[96];
+    if (selA >= 0 && selA != selB) snprintf(inf, sizeof(inf), "%.2fs total   selection %.3fs - %.3fs (%.3fs)", N / (double)SR, a / (double)SR, b / (double)SR, (b - a) / (double)SR);
+    else snprintf(inf, sizeof(inf), "%.2fs total   (no selection - edits apply to the whole sound)", N / (double)SR);
+    text(X + 404, Y + 9, inf, C_DIM, fNorm);
+    int x = X + 14, y = Y + 38;
+    if (button(x, y, 86, 26, "Play sel", 0)) ne_play(a, b);
+    if (button(x + 90, y, 76, 26, "Play all", 0)) ne_play(0, N);
+    if (button(x + 170, y, 56, 26, "Stop", 0)) ne_stop();
+    x += 244;
+    struct { const char *n; int op; double arg; const char *tip; } ops[] = {
+        {"Cut", NE_CUT, 0, "Delete the selection (Delete key)"}, {"Crop", NE_CROP, 0, "Keep only the selection"},
+        {"Silence", NE_SILENCE, 0, "Make the selection silent"}, {"Reverse", NE_REVERSE, 0, "Play the selection backwards"},
+        {"Normalize", NE_NORM, 0, "Make the selection as loud as possible without clipping"},
+        {"Fade In", NE_FADEIN, 0, "Fade the selection in"}, {"Fade Out", NE_FADEOUT, 0, "Fade the selection out"},
+        {"-3 dB", NE_GAIN, -3, "Quieter"}, {"+3 dB", NE_GAIN, 3, "Louder"},
+        {"Pitch -1", NE_PITCH, -1, "Down a semitone (also slower)"}, {"Pitch +1", NE_PITCH, 1, "Up a semitone (also faster)"},
+        {"-12", NE_PITCH, -12, "Down an octave"}, {"+12", NE_PITCH, 12, "Up an octave"},
+        {"Repeat", NE_REPEAT, 0, "Duplicate the selection right after itself"},
+    };
+    for (int i = 0; i < (int)(sizeof(ops) / sizeof(ops[0])); i++) {
+        int w = textw(ops[i].n, fNorm) + 18;
+        if (x + w > X + Wd - 240) { x = X + 258; y += 30; }
+        if (button(x, y, w, 26, ops[i].n, 0)) ne_apply(ops[i].op, ops[i].arg);
+        hint(x, y, w, 26, ops[i].tip);
+        x += w + 4;
+    }
+    int rx = X + Wd - 232;
+    if (button(rx, Y + 38, 108, 26, "New Sound", 0)) {
+        int n; short *d = ne_copy_sel(&n);
+        if (n > 1) {
+            push_undo();
+            char nm[40]; snprintf(nm, sizeof(nm), "%.30s edit", P.smp[neSlot].name);
+            int sl = new_slot(nm, d, n);
+            if (sl >= 0) { int c = add_sampler(sl, nm); if (c >= 0) { note_add(curpat, c, 0, TPS, 60, 100); selch = c; setToast("Selection added as a new sound in the Channel Rack"); } }
+        } else free(d);
+    }
+    hint(rx, Y + 38, 108, 26, "Turn the selection (or whole sound) into a new sampler sound");
+    if (button(rx + 112, Y + 38, 108, 26, "To Library", 0)) {
+        int n; short *d = ne_copy_sel(&n);
+        if (n > 1) {
+            char nm[40]; snprintf(nm, sizeof(nm), "%.30s edit", P.smp[neSlot].name);
+            char file[48]; snprintf(file, sizeof(file), "s%08lx%04xL.pcm", (unsigned long)GetTickCount(), (unsigned)(rand() & 0xFFFF));
+            if (save_pcm(file, d, n)) { lib_add_audio(nm, file, n); setToast("Saved to the Library"); }
+        }
+        free(d);
+    }
+    y += 34;
+
+    int rulerH = 20;
+    int gx = X + 14, gy = y + rulerH, gw = Wd - 28, gh = Y + Hd - 30 - gy;
+    double fit = (double)N / gw;
+    if (neFpp <= 0 || neFpp > fit) neFpp = fit;
+    if (neFpp < 0.05) neFpp = 0.05;
+    if (hit(gx, gy - rulerH, gw, gh + rulerH)) {
+        if (in.wheel != 0) {
+            if (ctrl()) {
+                double mf = neScroll + (in.mx - gx) * neFpp;
+                neFpp *= in.wheel > 0 ? 1 / 1.25 : 1.25;
+                if (neFpp > fit) neFpp = fit;
+                if (neFpp < 0.05) neFpp = 0.05;
+                neScroll = mf - (in.mx - gx) * neFpp;
+            } else neScroll -= in.wheel * 80 * neFpp;
+        }
+        static int pmx;
+        if (in.mp && !consumed) { consumed = 1; active = 92; pmx = in.mx; }
+        if (active == 92 && in.m) { neScroll -= (in.mx - pmx) * neFpp; pmx = in.mx; SetCursor(LoadCursor(NULL, IDC_SIZEWE)); }
+        snprintf(status, sizeof(status), "Drag: select   Ctrl+wheel: zoom   Wheel / middle-drag: scroll   Delete: cut   Ctrl+A: select all   Edits apply to every use of this sound");
+    }
+    double maxS = N - gw * neFpp; if (maxS < 0) maxS = 0;
+    if (neScroll > maxS) neScroll = maxS;
+    if (neScroll < 0) neScroll = 0;
+
+    fill(gx, gy - rulerH, gw, rulerH, C_PANEL2);
+    fill(gx, gy, gw, gh, RGB(16, 18, 22));
+    clip(gx, gy - rulerH, gw, gh + rulerH);
+    double secPx = SR / neFpp;
+    double step = 0.001;
+    static const double steps[] = {0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60};
+    for (int i = 0; i < 13; i++) { step = steps[i]; if (step * secPx > 80) break; }
+    double t0 = floor(neScroll / SR / step) * step;
+    for (double t = t0; t * SR < neScroll + gw * neFpp; t += step) {
+        int lx = gx + (int)((t * SR - neScroll) / neFpp);
+        line(lx, gy - rulerH + 8, lx, gy + gh, RGB(44, 50, 60));
+        char tb[24]; snprintf(tb, sizeof(tb), step < 0.01 ? "%.3fs" : step < 1 ? "%.2fs" : "%.0fs", t);
+        text(lx + 3, gy - rulerH + 2, tb, C_DIM, fSmall);
+    }
+    if (selA >= 0 && selA != selB) {
+        int sx0 = gx + (int)((a - neScroll) / neFpp), sx1 = gx + (int)((b - neScroll) / neFpp);
+        fill(sx0, gy, sx1 - sx0 + 1, gh, RGB(52, 46, 20));
+        line(sx0, gy, sx0, gy + gh, C_WARN); line(sx1, gy, sx1, gy + gh, C_WARN);
+    }
+    ne_wave(neSlot, gx, gy + 6, gw, gh - 12, neScroll, neFpp, RGB(250, 204, 21));
+    if (selA >= 0 && selA == selB) { int cx = gx + (int)((selA - neScroll) / neFpp); line(cx, gy, cx, gy + gh, C_WHITE); }
+    if (eng->pvOn && eng->pvData == sc->data) {
+        int px = gx + (int)((eng->pvPos - neScroll) / neFpp);
+        line(px, gy, px, gy + gh, C_OK);
+    }
+    unclip();
+    int mf = (int)(neScroll + (in.mx - gx) * neFpp);
+    if (mf < 0) mf = 0;
+    if (mf > N) mf = N;
+    if (hit(gx, gy - rulerH, gw, gh + rulerH) && in.lp && !consumed) { consumed = 1; active = 91; selA = selB = mf; }
+    if (active == 91 && in.l) {
+        selB = mf;
+        if (in.mx > gx + gw - 10) neScroll += 20 * neFpp;
+        if (in.mx < gx + 10) neScroll -= 20 * neFpp;
+    }
+    textl(X + 14, Y + Hd - 26, Wd - 28, 20, "Tip: open a sound from its instrument panel (Edit) or a track clip (Edit) to jump straight here", C_DIM, fSmall);
 }
 
 // piano roll
@@ -2591,6 +2871,7 @@ plDone:
         }
         x += 90;
         if (button(x, by + 14, 64, 26, "Delete", 0)) { begin_edit(); P.aclips[aSel] = P.aclips[--P.naclips]; aSel = -1; }
+        else if (button(x + 70, by + 14, 54, 26, "Edit", 0)) ne_open(a->smp, a->srcOff, a->srcOff + a->len);
         textl(kx + 220, by + 44, pw - 16 - (kx + 220 - bx) - 10, 22, "Alt+click a clip to cut it   Drag edges to trim   Shift while dragging = fine", C_DIM, fSmall);
     }
 }
@@ -2667,12 +2948,12 @@ static void header(void) {
     line(0, 34, W, 34, C_LINE);
     text(14, 4, "PULSE", C_ACC, fLogo);
     int x = 100;
-    struct { const char *n; int id; } fb[] = {{"New", 1}, {"Open", 2}, {"Save", 3}, {"Save As", 4}, {"Export WAV", 5}, {"Import Audio", 8}, {"Library", 9}, {"Undo", 6}, {"Redo", 7}};
-    for (int i = 0; i < 9; i++) {
+    struct { const char *n; int id; } fb[] = {{"New", 1}, {"Open", 2}, {"Save", 3}, {"Save As", 4}, {"Export WAV", 5}, {"Import Audio", 8}, {"Library", 9}, {"Note Editor", 10}, {"Undo", 6}, {"Redo", 7}};
+    for (int i = 0; i < 10; i++) {
         int w = textw(fb[i].n, fNorm) + 20;
         if (fb[i].id == 8) hint(x, 5, w, 24, "Import a WAV / MP3 as a sound or a track (or drag a file onto the window)");
-        if (i == 7) x += 14;
-        if (button(x, 5, w, 24, fb[i].n, fb[i].id == 9 && view == 5)) {
+        if (i == 8) x += 14;
+        if (button(x, 5, w, 24, fb[i].n, (fb[i].id == 9 && view == 5) || (fb[i].id == 10 && view == 6))) {
             switch (fb[i].id) {
             case 1: new_project(); break;
             case 2: do_open(); break;
@@ -2683,6 +2964,7 @@ static void header(void) {
             case 7: do_redo(); break;
             case 8: do_import(); break;
             case 9: view = 5; break;
+            case 10: view = 6; break;
             }
         }
         x += w + 6;
@@ -2816,6 +3098,8 @@ static void handle_keys(void) {
     if (in.kp[VK_F9]) view = 3;
     if (in.kp[VK_F8]) view = 4;
     if (in.kp[VK_F4]) view = 5;
+    if (in.kp[VK_F3]) view = 6;
+    if (view == 6 && in.kp[VK_DELETE]) ne_apply(NE_CUT, 0);
     if (ctrl()) {
         if (in.kp['Z']) { if (shift()) do_redo(); else do_undo(); }
         if (in.kp['Y']) do_redo();
@@ -2830,6 +3114,7 @@ static void handle_keys(void) {
             if (in.kp['A']) { begin_edit(); gestureUndo = 0; sel_all(); }
             if (in.kp['L']) lib_save_notes();
         }
+        if (view == 6 && in.kp['A'] && neSlot >= 0) { selA = 0; selB = scache[neSlot].frames; }
         return;
     }
     if ((view == 1 || view == 4) && in.kp[VK_DELETE]) sel_delete();
@@ -2876,6 +3161,7 @@ static void frame(void) {
     case 3: view_mixer(X, top, Wd, Hd); break;
     case 4: view_pixie(X, top, Wd, Hd); break;
     case 5: view_library(X, top, Wd, Hd); break;
+    case 6: view_noteed(X, top, Wd, Hd); break;
     }
     header();
     if (impOpen) { in.lp = svLp; in.rp = svRp; in.mp = svMp; in.wheel = svW; consumed = 0; import_overlay(); }
