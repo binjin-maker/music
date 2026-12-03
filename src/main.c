@@ -934,13 +934,165 @@ static void view_rack(int X, int Y, int Wd, int Hd) {
     inst_panel(X + gw + 10, Y, panelW, Hd);
 }
 
+
+static int snapT = TPS;
+static int lastLen = TPS;
+
+// ---------- selection / groups (Note.pad0 = selected) ----------
+static void lane_range(Channel *c, int *lo, int *hi);
+#define MAXGRP 8192
+static int gN;
+static short gCh[MAXGRP];
+static int gIdx[MAXGRP];
+static uint32_t gStart[MAXGRP], gLen[MAXGRP];
+static uint8_t gKey[MAXGRP];
+static double gGrabT;
+static int gGrabK, gMode, gPrevCh = -1, gPrevKey = -1, gAnchor = -1;
+
+static int in_scope(int c) {
+    if (c < 0 || c >= P.nch) return 0;
+    if (view == 1) return c == selch;
+    if (view == 4) return P.ch[c].spare[0] > 0.5f;
+    return 0;
+}
+static void sel_clear(void) { for (int i = 0; i < P.npool; i++) P.pool[i].pad0 = 0; }
+static int sel_count(void) {
+    int n = 0;
+    for (int c = 0; c < P.nch; c++) if (in_scope(c)) for (int i = 0; i < PC(curpat, c); i++) n += PN(curpat, c)[i].pad0 != 0;
+    return n;
+}
+static void sel_all(void) {
+    sel_clear();
+    for (int c = 0; c < P.nch; c++) if (in_scope(c)) for (int i = 0; i < PC(curpat, c); i++) PN(curpat, c)[i].pad0 = 1;
+}
+static void grp_capture(int anchorCh, int anchorIdx) {
+    gN = 0; gAnchor = -1;
+    for (int c = 0; c < P.nch; c++) {
+        if (!in_scope(c)) continue;
+        Note *ns = PN(curpat, c);
+        for (int i = 0; i < PC(curpat, c) && gN < MAXGRP; i++) {
+            if (!ns[i].pad0) continue;
+            if (c == anchorCh && i == anchorIdx) gAnchor = gN;
+            gCh[gN] = c; gIdx[gN] = i; gStart[gN] = ns[i].start; gLen[gN] = ns[i].len; gKey[gN] = ns[i].key;
+            gN++;
+        }
+    }
+}
+static void key_bounds(int c, int *lo, int *hi) {
+    if (view == 4) lane_range(&P.ch[c], lo, hi);
+    else { *lo = 0; *hi = 127; }
+}
+static void grp_move(double mt, int mk, int plen) {
+    int dt = (int)(floor((mt - gGrabT) / snapT + 0.5) * snapT);
+    int dk = mk - gGrabK;
+    for (int g = 0; g < gN; g++) {
+        int lo, hi; key_bounds(gCh[g], &lo, &hi);
+        if ((int)gStart[g] + dt < 0) dt = -(int)gStart[g];
+        if ((int)gStart[g] + dt > plen - 1) dt = plen - 1 - (int)gStart[g];
+        if (gKey[g] + dk < lo) dk = lo - gKey[g];
+        if (gKey[g] + dk > hi) dk = hi - gKey[g];
+    }
+    for (int g = 0; g < gN; g++) {
+        Note *n = &PN(curpat, gCh[g])[gIdx[g]];
+        n->start = gStart[g] + dt;
+        n->key = gKey[g] + dk;
+    }
+    if (gAnchor >= 0) {
+        int c = gCh[gAnchor], k = gKey[gAnchor] + dk;
+        if (k != gPrevKey) { if (gPrevKey >= 0) preview_off(gPrevCh, gPrevKey); preview_hold(c, k, 100); gPrevCh = c; gPrevKey = k; }
+    }
+}
+static void grp_scale(double mt) {
+    int dl = (int)(floor((mt - gGrabT) / snapT + 0.5) * snapT);
+    for (int g = 0; g < gN; g++) {
+        int nl = (int)gLen[g] + dl;
+        int mn = snapT < (int)gLen[g] ? snapT : (int)gLen[g];
+        if (nl < mn) nl = mn;
+        if (nl < 1) nl = 1;
+        PN(curpat, gCh[g])[gIdx[g]].len = nl;
+    }
+    if (gAnchor >= 0) lastLen = PN(curpat, gCh[gAnchor])[gIdx[gAnchor]].len;
+}
+static void grp_end(void) {
+    if (gPrevKey >= 0) preview_off(gPrevCh, gPrevKey);
+    gPrevKey = -1; gMode = 0; gN = 0;
+}
+
+typedef struct { short ch; uint32_t start, len; uint8_t key, vel; } ClipNote;
+static ClipNote cbuf[MAXGRP];
+static int cbN = 0, cbPat = -1;
+static uint32_t cbMin = 0, cbSpan = 0;
+
+static void sel_copy(int cut) {
+    cbN = 0;
+    uint32_t mn = 0xFFFFFFFFu, mx = 0;
+    for (int c = 0; c < P.nch; c++) {
+        if (!in_scope(c)) continue;
+        Note *ns = PN(curpat, c);
+        for (int i = 0; i < PC(curpat, c) && cbN < MAXGRP; i++) {
+            if (!ns[i].pad0) continue;
+            cbuf[cbN++] = (ClipNote){(short)c, ns[i].start, ns[i].len, ns[i].key, ns[i].vel};
+            if (ns[i].start < mn) mn = ns[i].start;
+            if (ns[i].start + ns[i].len > mx) mx = ns[i].start + ns[i].len;
+        }
+    }
+    if (!cbN) { setToast("Nothing selected - hold Shift and drag to select"); return; }
+    for (int i = 0; i < cbN; i++) cbuf[i].start -= mn;
+    cbMin = mn; cbSpan = mx - mn; cbPat = curpat;
+    if (cut) {
+        push_undo();
+        for (int c = 0; c < P.nch; c++) if (in_scope(c)) for (int i = PC(curpat, c) - 1; i >= 0; i--) if (PN(curpat, c)[i].pad0) note_remove(&P, curpat, c, i);
+    }
+    char b[64]; snprintf(b, sizeof(b), "%s %d note%s", cut ? "Cut" : "Copied", cbN, cbN == 1 ? "" : "s"); setToast(b);
+}
+static void sel_paste(void) {
+    if (!cbN) { setToast("Clipboard is empty"); return; }
+    if (view != 1 && view != 4) { setToast("Paste in the Piano Roll or Pixie"); return; }
+    push_undo();
+    sel_clear();
+    int plen = P.pat[curpat].bars * TPB;
+    uint32_t off = cbMin;
+    if (cbPat == curpat) { uint32_t span = cbSpan < 1 ? 1 : cbSpan; off = cbMin + ((span + 15) / 16) * 16; }
+    int placed = 0, skipped = 0;
+    for (int i = 0; i < cbN; i++) {
+        int c = (view == 1 || cbuf[i].ch >= P.nch) ? selch : cbuf[i].ch;
+        uint32_t st = off + cbuf[i].start;
+        if (st >= (uint32_t)plen) { skipped++; continue; }
+        int idx = note_insert(&P, curpat, c, st, cbuf[i].len, cbuf[i].key, cbuf[i].vel);
+        if (idx < 0) { skipped++; continue; }
+        PN(curpat, c)[idx].pad0 = 1;
+        if (view == 4) P.ch[c].spare[0] = 1;
+        placed++;
+    }
+    cbMin = off; cbPat = curpat;
+    char b[80];
+    if (skipped) snprintf(b, sizeof(b), "Pasted %d (%d past the pattern end - make it longer)", placed, skipped);
+    else snprintf(b, sizeof(b), "Pasted %d note%s", placed, placed == 1 ? "" : "s");
+    setToast(b);
+}
+static void sel_delete(void) {
+    if (!sel_count()) return;
+    push_undo();
+    for (int c = 0; c < P.nch; c++) if (in_scope(c)) for (int i = PC(curpat, c) - 1; i >= 0; i--) if (PN(curpat, c)[i].pad0) note_remove(&P, curpat, c, i);
+}
+static void draw_box(int x0, int y0, int x1, int y1) {
+    if (x1 < x0) { int t = x0; x0 = x1; x1 = t; }
+    if (y1 < y0) { int t = y0; y0 = y1; y1 = t; }
+    line(x0, y0, x1, y0, C_ACC); line(x1, y0, x1, y1, C_ACC);
+    line(x1, y1, x0, y1, C_ACC); line(x0, y1, x0, y0, C_ACC);
+}
+static int box_hit(int bx0, int by0, int bx1, int by1, int x, int y, int w, int h) {
+    if (bx1 < bx0) { int t = bx0; bx0 = bx1; bx1 = t; }
+    if (by1 < by0) { int t = by0; by0 = by1; by1 = t; }
+    return x < bx1 && x + w > bx0 && y < by1 && y + h > by0;
+}
+
 // piano roll
 static float prZoom = 26;
 static int prTop = 84;
 static int prScrollX = 0;
-static int snapT = TPS;
-static int lastLen = TPS;
 static int prNote = -1, prMode = 0, prPrevKey = -1, prKeyPrev = -1;
+static int boxX0, boxY0;
 static double prGrab = 0;
 
 static const char *NOTE_NAMES[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
@@ -1036,7 +1188,8 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
         if (nx > gx + gw || nx + nw < gx) continue;
         int ny = gy + (prTop - n->key) * keyH;
         COLORREF col = mixc(CC(ch->color), C_BG, 0.35f - n->vel / 127.0f * 0.35f);
-        rrect(nx, ny, nw, keyH, 4, col, i == prNote && prMode ? C_WHITE : mixc(col, C_BG, 0.5f));
+        if (n->pad0) col = mixc(col, C_WHITE, 0.45f);
+        rrect(nx, ny, nw, keyH, 4, col, (n->pad0 || (i == prNote && prMode)) ? C_WHITE : mixc(col, C_BG, 0.5f));
         if (nw > 30) {
             char nb[8]; snprintf(nb, sizeof(nb), "%s%d", NOTE_NAMES[n->key % 12], n->key / 12);
             text(nx + 4, ny, nb, RGB(15, 18, 22), fSmall);
@@ -1095,11 +1248,23 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
             if (in.mx >= nx && in.mx < nx + nw && in.my >= ny && in.my < ny + keyH) { found = i; edge = in.mx > nx + nw - 7; break; }
         }
         if (found >= 0) SetCursor(LoadCursor(NULL, edge ? IDC_SIZEWE : IDC_SIZEALL));
-        snprintf(status, sizeof(status), "%s%d   Left: draw / move   Drag edge or double-click + drag: stretch   Right: delete   Wheel: scroll   Ctrl+wheel: zoom   Shift+wheel: pan",
+        snprintf(status, sizeof(status), "%s%d   Left: draw / move   Edge or double-click: stretch   Right: delete   Shift+drag: select   Ctrl+C/V: copy/paste   Middle: pan",
                  NOTE_NAMES[mk % 12], mk / 12);
-        if (in.lp) {
+        if (in.lp && shift()) {
+            consumed = 1;
+            if (found >= 0) { begin_edit(); NS[found].pad0 ^= 1; active = 65; }
+            else { active = 66; boxX0 = in.mx + prScrollX; boxY0 = in.my - gy + (127 - prTop) * keyH; }
+        } else if (in.lp && found >= 0 && NS[found].pad0 && sel_count() > 1) {
             consumed = 1;
             begin_edit();
+            grp_capture(selch, found);
+            gGrabT = mt; gGrabK = mk; gMode = (edge || in.dbl) ? 2 : 1;
+            if (gMode == 1) { gPrevCh = selch; gPrevKey = NS[found].key; preview_hold(selch, NS[found].key, NS[found].vel); }
+            active = 67;
+        } else if (in.lp) {
+            consumed = 1;
+            begin_edit();
+            if (found < 0 || !NS[found].pad0) sel_clear();
             if (found >= 0) {
                 prNote = found;
                 Note *n = &NS[found];
@@ -1115,6 +1280,25 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
         }
         if (in.rp) { consumed = 1; begin_edit(); active = 62; }
         if (active == 62 && in.r && found >= 0) { note_remove(&P, K, selch, found); NC = PC(K, selch); }
+    }
+    if (active == 67) {
+        if (in.l) { if (gMode == 1) grp_move(mt, mk, plen); else grp_scale(mt); }
+        else grp_end();
+    }
+    if (active == 66) {
+        int bx = boxX0 - prScrollX, by = boxY0 + gy - (127 - prTop) * keyH;
+        clip(gx, gy, gw, gh);
+        draw_box(bx, by, in.mx, in.my);
+        unclip();
+        if (!in.l) {
+            begin_edit();
+            for (int i = 0; i < NC; i++) {
+                Note *n = &NS[i];
+                int nx = gx + (int)(n->start * ppt) - prScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
+                int ny = gy + (prTop - n->key) * keyH;
+                if (box_hit(bx, by, in.mx, in.my, nx, ny, nw, keyH)) n->pad0 = 1;
+            }
+        }
     }
     if (active == 61 && in.l && prNote >= 0 && prNote < NC) {
         Note *n = &NS[prNote];
@@ -1342,7 +1526,8 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
             if (nx > gx + gw || nx + nw < gx) continue;
             int ny = ly + (hi - n->key) * kh;
             COLORREF col = mixc(cc, C_BG, 0.35f - n->vel / 127.0f * 0.35f);
-            rrect(nx, ny, nw, kh, 3, col, (pxCh == c && pxNote == i && pxMode) ? C_WHITE : mixc(col, C_BG, 0.5f));
+            if (n->pad0) col = mixc(col, C_WHITE, 0.45f);
+            rrect(nx, ny, nw, kh, 3, col, (n->pad0 || (pxCh == c && pxNote == i && pxMode)) ? C_WHITE : mixc(col, C_BG, 0.5f));
         }
         if (playing && !songmode) { int phx = gx + (int)(uiTick * ppt) - pxScrollX; line(phx, ly, phx, ly + lh, C_WARN); }
         clip(X + 1, gy, Wd - 2, gh);
@@ -1382,10 +1567,21 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
                 if (in.mx >= nx && in.mx < nx + nw) { found = i; edge = in.mx > nx + nw - 7; break; }
             }
             if (found >= 0) SetCursor(LoadCursor(NULL, edge ? IDC_SIZEWE : IDC_SIZEALL));
-            snprintf(status, sizeof(status), "%s  %s%d   Left: draw / move   Drag edge or double-click + drag: stretch   Right: delete   Middle: pan",
+            snprintf(status, sizeof(status), "%s  %s%d   Left: draw / move   Edge or double-click: stretch   Right: delete   Shift+drag: select   Ctrl+C/V: copy/paste   Middle: pan",
                      P.ch[c].name, NOTE_NAMES[mk % 12], mk / 12);
-            if (in.lp) {
+            if (in.lp && shift()) {
+                consumed = 1;
+                if (found >= 0) { begin_edit(); ns[found].pad0 ^= 1; active = 85; }
+                else { active = 83; boxX0 = in.mx + pxScrollX; boxY0 = in.my + pxScrollY; }
+            } else if (in.lp && found >= 0 && ns[found].pad0 && sel_count() > 1) {
+                consumed = 1; begin_edit(); selch = c;
+                grp_capture(c, found);
+                gGrabT = mt; gGrabK = mk; gMode = (edge || in.dbl) ? 2 : 1;
+                if (gMode == 1) { gPrevCh = c; gPrevKey = ns[found].key; preview_hold(c, ns[found].key, ns[found].vel); }
+                pxCh = c; active = 84;
+            } else if (in.lp) {
                 consumed = 1; begin_edit(); selch = c; pxCh = c;
+                if (found < 0 || !ns[found].pad0) sel_clear();
                 if (found >= 0) {
                     pxNote = found;
                     if (edge || in.dbl) { pxMode = 2; pxPrevKey = -1; }
@@ -1408,6 +1604,32 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
             Note *n = &PN(K, c)[i];
             int nx = gx + (int)(n->start * ppt) - pxScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
             if (n->key == mk && in.mx >= nx && in.mx < nx + nw) { note_remove(&P, K, c, i); break; }
+        }
+    }
+    if (active == 84) {
+        if (in.l && pxCh >= 0 && laneY[pxCh] > -50000) {
+            int mk = laneHi[pxCh] - (int)floor((in.my - laneY[pxCh]) / (double)laneKH[pxCh]);
+            if (gMode == 1) grp_move(mt, mk, plen); else grp_scale(mt);
+        } else if (!in.l) grp_end();
+    }
+    if (active == 83) {
+        int bx = boxX0 - pxScrollX, by = boxY0 - pxScrollY;
+        clip(gx, gy, gw, gh);
+        draw_box(bx, by, in.mx, in.my);
+        unclip();
+        if (!in.l) {
+            begin_edit();
+            for (int c = 0; c < P.nch; c++) {
+                if (laneY[c] < -50000) continue;
+                Note *ns = PN(K, c);
+                for (int i = 0; i < PC(K, c); i++) {
+                    Note *n = &ns[i];
+                    if (n->key < laneLo[c] || n->key > laneHi[c]) continue;
+                    int nx = gx + (int)(n->start * ppt) - pxScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
+                    int ny = laneY[c] + (laneHi[c] - n->key) * laneKH[c];
+                    if (box_hit(bx, by, in.mx, in.my, nx, ny, nw, laneKH[c])) n->pad0 = 1;
+                }
+            }
         }
     }
     if (active == 81 && in.l && pxCh >= 0 && pxCh < P.nch && pxNote >= 0 && pxNote < PC(K, pxCh) && laneY[pxCh] > -50000) {
@@ -1830,8 +2052,16 @@ static void handle_keys(void) {
         if (in.kp['O']) do_open();
         if (in.kp['N']) new_project();
         if (in.kp['E']) do_export();
+        if (view == 1 || view == 4) {
+            if (in.kp['C']) sel_copy(0);
+            if (in.kp['X']) sel_copy(1);
+            if (in.kp['V']) sel_paste();
+            if (in.kp['A']) { begin_edit(); gestureUndo = 0; sel_all(); }
+        }
         return;
     }
+    if ((view == 1 || view == 4) && in.kp[VK_DELETE]) sel_delete();
+    if ((view == 1 || view == 4) && in.kp[VK_ESCAPE]) sel_clear();
     if (in.kp[VK_UP]) curpat = (curpat + P.npat - 1) % P.npat;
     if (in.kp[VK_DOWN]) curpat = (curpat + 1) % P.npat;
     if (in.kp[VK_OEM_4] && kbOct > -3) kbOct--;

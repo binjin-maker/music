@@ -35,6 +35,15 @@ Pattern length: pick 1/2/4/8 bars or type any length up to 9999 bars into the bo
 Drums: Kick, Snare, Clap, Hat, Open Hat (choked by Hat), Tom, 808.
 Synths: Bass, Lead, Pad, Pluck, Keys, Supersaw, Sub. The subtractive synth has saw/square/tri/sine/noise waves, up to 3 unison voices, a sub osc, a resonant filter with its own envelope, and ADSR.
 
+## Selecting notes (Piano Roll + Pixie)
+
+- **Shift+drag** on empty space: box-select (adds to the selection). **Shift+click** a note: toggle it.
+- **Drag a selected note:** moves the whole group together, keeping the spacing.
+- **Drag a selected note's right edge** (or double-click and drag): every selected note gets longer or shorter by the same amount, and their start spacing doesn't change.
+- **Ctrl+C / Ctrl+X / Ctrl+V**: copy / cut / paste. Pasting into the same pattern drops the notes right after the copied block (paste again to keep going). In the Piano Roll it pastes onto the current sound; in Pixie each note goes back to its own sound.
+- **Ctrl+A**: select all. **Delete**: delete the selection. **Esc**: deselect.
+- Clicking empty space without Shift deselects.
+
 ## Keys
 
 - **Space**: play/stop
