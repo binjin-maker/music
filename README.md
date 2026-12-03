@@ -20,12 +20,14 @@ After that it keeps itself updated (see below).
 
 | Key | View | What it does |
 |---|---|---|
-| F6 | **Rack** | One row per instrument. Click steps to toggle (drag to paint, right-drag to erase). Each row has volume/pan knobs and a mute LED. Click a name to select and audition it, double-click to open the piano roll. The right panel edits the selected instrument. |
-| F7 | **Piano Roll** | Click to draw notes, drag to move, drag the right edge to resize, right-click to delete. Has a velocity lane, snap (1/4 step to beat), quantize and octave shift. Ctrl+wheel zooms, shift+wheel pans. |
+| F6 | **Rack** | One row per instrument. Click steps to toggle (drag to paint, right-drag to erase). Double-click a step and drag right to stretch it into one long note. Each row has volume/pan knobs and a mute LED. Click a name to select and audition it, double-click to open the piano roll. The right panel edits the selected instrument. |
+| F7 | **Piano Roll** | Click to draw notes, drag to move, drag the right edge (or double-click a note and drag) to stretch it, right-click to delete. Hold the middle mouse button to pan. Has a velocity lane, snap (1/4 step to beat), quantize and octave shift. Ctrl+wheel zooms, shift+wheel pans. |
 | F5 | **Playlist** | Pick a pattern on the left, then click the grid to place it. Drag clips to move them, right-click to delete. Click the timeline to jump there. 16 tracks with mute. |
 | F9 | **Mixer** | Master + 8 inserts with fader, meters, pan, low-pass filter, ping-pong delay and reverb send. Mute/solo on each insert. |
 
 **PAT** loops the current pattern and **SONG** plays the playlist.
+
+Pattern length: pick 1/2/4/8 bars or type any length up to 9999 bars into the box next to them. Up to 32,768 notes per project. The playlist also pans with the middle mouse button.
 
 ## Instruments
 

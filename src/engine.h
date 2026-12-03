@@ -1,10 +1,12 @@
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
 #define SR 44100
 #define MAXCH 24
 #define MAXPAT 32
-#define MAXNOTES 256
+#define MAXPOOL 32768
+#define MAXBARS 9999
 #define NMIX 9
 #define PLTRACKS 16
 #define MAXCLIPS 512
@@ -12,12 +14,12 @@
 #define TPB 64
 #define MAXVOICES 64
 #define PROJ_MAGIC 0x504C5345u
-#define PROJ_VERSION 1
+#define PROJ_VERSION 2
 
 enum { IT_SYNTH, IT_KICK, IT_SNARE, IT_HAT, IT_OHAT, IT_CLAP, IT_TOM, IT_808, IT_COUNT };
 enum { W_SAW, W_SQUARE, W_TRI, W_SINE, W_NOISE, W_COUNT };
 
-typedef struct { uint16_t start, len; uint8_t key, vel; } Note;
+typedef struct { uint32_t start, len; uint8_t key, vel, pad0, pad1; } Note;
 
 typedef struct {
     char name[24];
@@ -40,8 +42,7 @@ typedef struct {
 typedef struct {
     char name[24];
     int bars;
-    int count[MAXCH];
-    Note notes[MAXCH][MAXNOTES];
+    int spare[7];
 } Pattern;
 
 typedef struct { int16_t track, pat, bar, pad; } Clip;
@@ -58,6 +59,10 @@ typedef struct {
     int nch, npat, nclips, metronome;
     Channel ch[MAXCH];
     Pattern pat[MAXPAT];
+    int ncount[MAXPAT][MAXCH];
+    int noff[MAXPAT][MAXCH];
+    int npool;
+    Note pool[MAXPOOL];
     Clip clips[MAXCLIPS];
     Insert mix[NMIX];
     char trackname[PLTRACKS][16];
@@ -93,6 +98,13 @@ typedef struct { const char *name; int type; } PresetInfo;
 extern const PresetInfo PRESETS[];
 extern const int NPRESETS;
 
+static inline Note *pnotes(Project *p, int k, int c) { return &p->pool[p->noff[k][c]]; }
+void notes_reindex(Project *p);
+int note_insert(Project *p, int k, int c, uint32_t start, uint32_t len, int key, int vel);
+void note_remove(Project *p, int k, int c, int i);
+void notes_clear(Project *p, int k, int c);
+int notes_copy(Project *p, int dk, int dc, int sk, int sc);
+int project_load_blob(Project *out, const void *data, size_t len);
 void project_default(Project *p);
 void project_empty(Project *p);
 void project_sanitize(Project *p);

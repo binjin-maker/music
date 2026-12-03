@@ -18,6 +18,54 @@ const int NPRESETS = sizeof(PRESETS) / sizeof(PRESETS[0]);
 
 static float clampf(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
 
+void notes_reindex(Project *p) {
+    int o = 0;
+    for (int k = 0; k < MAXPAT; k++)
+        for (int c = 0; c < MAXCH; c++) { p->noff[k][c] = o; o += p->ncount[k][c]; }
+    p->npool = o;
+}
+
+int note_insert(Project *p, int k, int c, uint32_t start, uint32_t len, int key, int vel) {
+    if (p->npool >= MAXPOOL) return -1;
+    int pos = p->noff[k][c] + p->ncount[k][c];
+    memmove(&p->pool[pos + 1], &p->pool[pos], (p->npool - pos) * sizeof(Note));
+    Note *n = &p->pool[pos];
+    memset(n, 0, sizeof(*n));
+    n->start = start; n->len = len < 1 ? 1 : len; n->key = key; n->vel = vel;
+    p->ncount[k][c]++;
+    notes_reindex(p);
+    return p->ncount[k][c] - 1;
+}
+
+void note_remove(Project *p, int k, int c, int i) {
+    if (i < 0 || i >= p->ncount[k][c]) return;
+    int pos = p->noff[k][c] + i;
+    memmove(&p->pool[pos], &p->pool[pos + 1], (p->npool - pos - 1) * sizeof(Note));
+    p->ncount[k][c]--;
+    notes_reindex(p);
+}
+
+void notes_clear(Project *p, int k, int c) {
+    int n = p->ncount[k][c];
+    if (!n) return;
+    int pos = p->noff[k][c];
+    memmove(&p->pool[pos], &p->pool[pos + n], (p->npool - pos - n) * sizeof(Note));
+    p->ncount[k][c] = 0;
+    notes_reindex(p);
+}
+
+int notes_copy(Project *p, int dk, int dc, int sk, int sc) {
+    int n = p->ncount[sk][sc];
+    Note *tmp = malloc(sizeof(Note) * (n + 1));
+    memcpy(tmp, pnotes(p, sk, sc), sizeof(Note) * n);
+    notes_clear(p, dk, dc);
+    int ok = 1;
+    for (int i = 0; i < n; i++)
+        if (note_insert(p, dk, dc, tmp[i].start, tmp[i].len, tmp[i].key, tmp[i].vel) < 0) { ok = 0; break; }
+    free(tmp);
+    return ok;
+}
+
 void chan_preset(Channel *c, int pr) {
     int col = c->color, mix = c->mix;
     char nm[24]; strcpy(nm, c->name);
@@ -63,27 +111,27 @@ int channel_add(Project *p, int preset) {
     c->color = PALETTE[i % 12];
     c->mix = (i % 8) + 1;
     chan_preset(c, preset);
-    for (int k = 0; k < MAXPAT; k++) p->pat[k].count[i] = 0;
+    for (int k = 0; k < MAXPAT; k++) notes_clear(p, k, i);
     return i;
 }
 
 void channel_delete(Project *p, int idx) {
     if (idx < 0 || idx >= p->nch) return;
-    for (int i = idx; i < p->nch - 1; i++) {
-        p->ch[i] = p->ch[i + 1];
-        for (int k = 0; k < MAXPAT; k++) {
-            p->pat[k].count[i] = p->pat[k].count[i + 1];
-            memcpy(p->pat[k].notes[i], p->pat[k].notes[i + 1], sizeof(p->pat[k].notes[i]));
-        }
+    for (int k = 0; k < MAXPAT; k++) notes_clear(p, k, idx);
+    for (int i = idx; i < MAXCH - 1; i++) {
+        if (i < p->nch - 1) p->ch[i] = p->ch[i + 1];
+        for (int k = 0; k < MAXPAT; k++) p->ncount[k][i] = p->ncount[k][i + 1];
     }
+    for (int k = 0; k < MAXPAT; k++) p->ncount[k][MAXCH - 1] = 0;
     p->nch--;
-    for (int k = 0; k < MAXPAT; k++) p->pat[k].count[p->nch] = 0;
+    notes_reindex(p);
 }
 
 int pattern_new(Project *p) {
     if (p->npat >= MAXPAT) return -1;
     int i = p->npat++;
     memset(&p->pat[i], 0, sizeof(Pattern));
+    for (int c = 0; c < MAXCH; c++) notes_clear(p, i, c);
     snprintf(p->pat[i].name, 24, "Pattern %d", i + 1);
     p->pat[i].bars = 1;
     return i;
@@ -102,10 +150,11 @@ void project_empty(Project *p) {
     pattern_new(p);
 }
 
+static Project *dp;
+static int dk;
 static void addn(Pattern *pt, int ch, int start, int len, int key, int vel) {
-    if (pt->count[ch] >= MAXNOTES) return;
-    Note *n = &pt->notes[ch][pt->count[ch]++];
-    n->start = start; n->len = len; n->key = key; n->vel = vel;
+    (void)pt;
+    note_insert(dp, dk, ch, start, len, key, vel);
 }
 
 void project_default(Project *p) {
@@ -117,6 +166,7 @@ void project_default(Project *p) {
     p->mix[p->ch[lead].mix].reverb = 0.3f;
     p->mix[p->ch[clap].mix].reverb = 0.2f;
 
+    dp = p; dk = 0;
     Pattern *a = &p->pat[0];
     strcpy(a->name, "Beat");
     for (int s = 0; s < 16; s += 4) addn(a, kick, s * TPS, TPS, 60, 110);
@@ -125,12 +175,14 @@ void project_default(Project *p) {
     for (int s = 2; s < 16; s += 4) addn(a, ohat, s * TPS, TPS, 60, 85);
 
     int pb = pattern_new(p);
+    dk = pb;
     Pattern *b = &p->pat[pb];
     strcpy(b->name, "Bassline"); b->bars = 2;
     int bl[] = {45, 45, 57, 45, 48, 48, 60, 48, 43, 43, 55, 43, 41, 41, 53, 43};
     for (int i = 0; i < 16; i++) addn(b, bass, i * 2 * TPS + TPS, TPS * 2 - 1, bl[i], i % 4 == 2 ? 120 : 95);
 
     int pc = pattern_new(p);
+    dk = pc;
     Pattern *c = &p->pat[pc];
     strcpy(c->name, "Chords"); c->bars = 2;
     int ch1[4][3] = {{57, 60, 64}, {60, 64, 67}, {55, 59, 62}, {53, 57, 60}};
@@ -155,9 +207,17 @@ void project_sanitize(Project *p) {
     for (int k = 0; k < MAXPAT; k++) {
         Pattern *pt = &p->pat[k];
         pt->name[23] = 0;
-        if (pt->bars < 1 || pt->bars > 8) pt->bars = 1;
-        for (int c = 0; c < MAXCH; c++) if (pt->count[c] < 0 || pt->count[c] > MAXNOTES) pt->count[c] = 0;
+        if (pt->bars < 1 || pt->bars > MAXBARS) pt->bars = 1;
     }
+    long tot = 0;
+    for (int k = 0; k < MAXPAT; k++)
+        for (int c = 0; c < MAXCH; c++) {
+            if (p->ncount[k][c] < 0 || p->ncount[k][c] > MAXPOOL) p->ncount[k][c] = 0;
+            tot += p->ncount[k][c];
+        }
+    if (tot > MAXPOOL) memset(p->ncount, 0, sizeof(p->ncount));
+    notes_reindex(p);
+    for (int i = 0; i < p->npool; i++) { if (p->pool[i].key > 127) p->pool[i].key = 60; if (p->pool[i].len < 1) p->pool[i].len = 1; }
     for (int c = 0; c < MAXCH; c++) {
         p->ch[c].name[23] = 0;
         if (p->ch[c].mix < 0 || p->ch[c].mix >= NMIX) p->ch[c].mix = 0;
@@ -263,7 +323,7 @@ double engine_loop_len(Engine *e) {
     return p->pat[cp].bars * TPB;
 }
 
-static double swung(const Project *p, int start) {
+static double swung(const Project *p, uint32_t start) {
     double s = start;
     if (p->swing > 0 && (start % (2 * TPS)) == TPS) s += p->swing * TPS * 0.66;
     return s;
@@ -275,8 +335,9 @@ static void trig_pattern(Engine *e, int pat, double base, double a, double b, do
     int plen = pt->bars * TPB;
     for (int c = 0; c < p->nch; c++) {
         if (p->ch[c].mute) continue;
-        for (int i = 0; i < pt->count[c]; i++) {
-            Note *n = &pt->notes[c][i];
+        Note *ns = pnotes(p, pat, c);
+        for (int i = 0; i < p->ncount[pat][c]; i++) {
+            Note *n = &ns[i];
             if (n->start >= plen) continue;
             double s = base + swung(p, n->start);
             if (s >= a && s < b) engine_noteon(e, c, n->key, n->vel, (int64_t)(n->len * sp));
@@ -597,4 +658,57 @@ float *engine_bounce(Project *p, int songmode, int curpat, int *frames) {
     engine_free(e);
     *frames = total;
     return out;
+}
+
+typedef struct { uint16_t start, len; uint8_t key, vel; } NoteV1;
+typedef struct { char name[24]; int bars; int count[MAXCH]; NoteV1 notes[MAXCH][256]; } PatternV1;
+typedef struct {
+    uint32_t magic, version;
+    float bpm, swing, revsize, spare0;
+    int nch, npat, nclips, metronome;
+    Channel ch[MAXCH];
+    PatternV1 pat[MAXPAT];
+    Clip clips[MAXCLIPS];
+    Insert mix[NMIX];
+    char trackname[PLTRACKS][16];
+    int trackmute[PLTRACKS];
+} ProjectV1;
+
+int project_load_blob(Project *out, const void *data, size_t len) {
+    if (len < 8) return 0;
+    const uint32_t *hd = data;
+    if (hd[0] != PROJ_MAGIC) return 0;
+    if (hd[1] == PROJ_VERSION && len == sizeof(Project)) {
+        memcpy(out, data, sizeof(Project));
+        project_sanitize(out);
+        return 1;
+    }
+    if (hd[1] == 1 && len == sizeof(ProjectV1)) {
+        const ProjectV1 *o = data;
+        memset(out, 0, sizeof(Project));
+        out->magic = PROJ_MAGIC; out->version = PROJ_VERSION;
+        out->bpm = o->bpm; out->swing = o->swing; out->revsize = o->revsize;
+        out->nch = o->nch; out->npat = o->npat; out->nclips = o->nclips; out->metronome = o->metronome;
+        memcpy(out->ch, o->ch, sizeof(out->ch));
+        memcpy(out->clips, o->clips, sizeof(out->clips));
+        memcpy(out->mix, o->mix, sizeof(out->mix));
+        memcpy(out->trackname, o->trackname, sizeof(out->trackname));
+        memcpy(out->trackmute, o->trackmute, sizeof(out->trackmute));
+        notes_reindex(out);
+        for (int k = 0; k < MAXPAT; k++) {
+            memcpy(out->pat[k].name, o->pat[k].name, 24);
+            out->pat[k].bars = o->pat[k].bars;
+            for (int c = 0; c < MAXCH; c++) {
+                int n = o->pat[k].count[c];
+                if (n < 0 || n > 256) n = 0;
+                for (int i = 0; i < n; i++) {
+                    const NoteV1 *v = &o->pat[k].notes[c][i];
+                    note_insert(out, k, c, v->start, v->len, v->key, v->vel);
+                }
+            }
+        }
+        project_sanitize(out);
+        return 1;
+    }
+    return 0;
 }

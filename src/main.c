@@ -91,7 +91,7 @@ static int noFinalSave = 0;
 
 // ---------- input ----------
 typedef struct {
-    int mx, my, l, lp, lr, r, rp, rr, dbl;
+    int mx, my, l, lp, lr, r, rp, rr, dbl, m, mp;
     float wheel;
     int key[256], kp[256];
     char typed[64];
@@ -312,51 +312,82 @@ static void playIcon(int x, int y, int w, int h, int isPlaying) {
 }
 
 // ---------- pattern helpers ----------
-static int note_add(Pattern *pt, int c, int start, int len, int key, int vel) {
-    if (pt->count[c] >= MAXNOTES) { setToast("Note limit reached for this channel"); return -1; }
-    Note *n = &pt->notes[c][pt->count[c]];
-    n->start = start; n->len = len < 1 ? 1 : len; n->key = key; n->vel = vel;
-    return pt->count[c]++;
+#define PC(k, c) (P.ncount[k][c])
+#define PN(k, c) pnotes(&P, k, c)
+
+static int note_add(int k, int c, int start, int len, int key, int vel) {
+    int i = note_insert(&P, k, c, start, len, key, vel);
+    if (i < 0) setToast("Note limit reached (32768 notes)");
+    return i;
 }
-static void note_del(Pattern *pt, int c, int i) {
-    pt->notes[c][i] = pt->notes[c][--pt->count[c]];
+static int step_cover(int k, int c, int s) {
+    Note *ns = PN(k, c);
+    uint32_t t = s * TPS;
+    for (int i = 0; i < PC(k, c); i++) if (ns[i].start <= t && t < ns[i].start + ns[i].len) return i;
+    return -1;
 }
-static int step_on(Pattern *pt, int c, int s) {
-    for (int i = 0; i < pt->count[c]; i++) if (pt->notes[c][i].start == s * TPS) return 1;
+static int step_on(int k, int c, int s) {
+    Note *ns = PN(k, c);
+    for (int i = 0; i < PC(k, c); i++) if (ns[i].start == (uint32_t)(s * TPS)) return 1;
     return 0;
 }
-static void step_set(Pattern *pt, int c, int s, int on) {
-    int has = step_on(pt, c, s);
-    if (on && !has) note_add(pt, c, s * TPS, TPS, 60, 100);
-    if (!on && has) for (int i = pt->count[c] - 1; i >= 0; i--) if (pt->notes[c][i].start == s * TPS) note_del(pt, c, i);
+static void step_set(int k, int c, int s, int on) {
+    int has = step_on(k, c, s);
+    if (on && !has) note_add(k, c, s * TPS, TPS, 60, 100);
+    if (!on) { int i = step_cover(k, c, s); if (i >= 0) note_remove(&P, k, c, i); }
 }
-static int is_complex(Pattern *pt, int c) {
-    for (int i = 0; i < pt->count[c]; i++) {
-        Note *n = &pt->notes[c][i];
-        if (n->key != 60 || n->start % TPS || n->len != TPS) return 1;
+static int is_complex(int k, int c) {
+    if (P.pat[k].bars > 4) return 1;
+    Note *ns = PN(k, c);
+    for (int i = 0; i < PC(k, c); i++) {
+        Note *n = &ns[i];
+        if (n->key != 60 || n->start % TPS || n->len % TPS) return 1;
     }
     return 0;
 }
-static void draw_mini(Pattern *pt, int ch, int x, int y, int w, int h, COLORREF col) {
+static void draw_mini(int k, int ch, int x, int y, int w, int h, COLORREF col) {
     int lo = 127, hi = 0;
     for (int c = 0; c < P.nch; c++) {
         if (ch >= 0 && c != ch) continue;
-        for (int i = 0; i < pt->count[c]; i++) { int k = pt->notes[c][i].key; if (k < lo) lo = k; if (k > hi) hi = k; }
+        Note *ns = PN(k, c);
+        for (int i = 0; i < PC(k, c); i++) { int kk = ns[i].key; if (kk < lo) lo = kk; if (kk > hi) hi = kk; }
     }
     if (lo > hi) return;
     if (hi - lo < 8) { int m = (hi + lo) / 2; lo = m - 4; hi = m + 4; }
-    double plen = pt->bars * TPB;
+    double plen = P.pat[k].bars * TPB;
+    RECT cr; GetClipBox(dc, &cr);
     for (int c = 0; c < P.nch; c++) {
         if (ch >= 0 && c != ch) continue;
-        for (int i = 0; i < pt->count[c]; i++) {
-            Note *n = &pt->notes[c][i];
+        Note *ns = PN(k, c);
+        for (int i = 0; i < PC(k, c); i++) {
+            Note *n = &ns[i];
             int nx = x + (int)(n->start / plen * w);
             int nw = (int)(n->len / plen * w); if (nw < 2) nw = 2;
+            if (nx > cr.right || nx + nw < cr.left) continue;
             if (nx + nw > x + w) nw = x + w - nx;
             int ny = y + h - 3 - (n->key - lo) * (h - 6) / (hi - lo);
             fill(nx, ny - 1, nw, 2, col);
         }
     }
+}
+
+static char barsBuf[12];
+static void bars_picker(int x, int y, int k) {
+    Pattern *pt = &P.pat[k];
+    text(x, y + 4, "Bars", C_DIM, fNorm);
+    static const int opt[] = {1, 2, 4, 8};
+    for (int i = 0; i < 4; i++) {
+        char b[8]; snprintf(b, sizeof(b), "%d", opt[i]);
+        if (button(x + 38 + i * 30, y, 26, 24, b, pt->bars == opt[i])) { begin_edit(); pt->bars = opt[i]; }
+    }
+    if (editBuf == barsBuf) {
+        int b = atoi(barsBuf);
+        if (b > MAXBARS) { b = MAXBARS; snprintf(barsBuf, sizeof(barsBuf), "%d", b); }
+        if (b >= 1) pt->bars = b;
+    } else snprintf(barsBuf, sizeof(barsBuf), "%d", pt->bars);
+    int custom = pt->bars != 1 && pt->bars != 2 && pt->bars != 4 && pt->bars != 8;
+    textfield(900, x + 160, y, 60, 24, barsBuf, 5, fBold, custom ? C_ACC : C_TEXT);
+    hint(x + 160, y, 60, 24, "Custom length - click and type any number of bars (up to 9999), Enter to finish");
 }
 
 static void preview(int ch, int key, int vel) { if (npq < 64) pq[npq++] = (PrevEv){1, ch, key, vel, 0}; }
@@ -383,13 +414,18 @@ static int save_to(const wchar_t *path, Project *p) {
 static int load_from(const wchar_t *path, Project *p) {
     FILE *f = _wfopen(path, L"rb");
     if (!f) return 0;
-    static Project tmp;
-    size_t n = fread(&tmp, sizeof(Project), 1, f);
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len <= 0 || len > 64 * 1024 * 1024) { fclose(f); return 0; }
+    void *buf = malloc(len);
+    size_t n = fread(buf, 1, len, f);
     fclose(f);
-    if (n != 1 || tmp.magic != PROJ_MAGIC) return 0;
-    project_sanitize(&tmp);
-    memcpy(p, &tmp, sizeof(Project));
-    return 1;
+    static Project tmp;
+    int ok = n == (size_t)len && project_load_blob(&tmp, buf, len);
+    free(buf);
+    if (ok) memcpy(p, &tmp, sizeof(Project));
+    return ok;
 }
 static void autosave(void) {
     save_to(sessionPath, &P);
@@ -643,6 +679,8 @@ static int qwerty_note(int vk) {
 // ---------- views ----------
 static int rackScroll = 0;
 static int paintOn = 0;
+static int stretchCh = -1;
+static uint32_t stretchStart = 0;
 
 static const char *TYPE_NAMES[] = {"Synth", "Kick", "Snare", "Hat", "Open Hat", "Clap", "Tom", "808"};
 static const char *WAVE_NAMES[] = {"Saw", "Square", "Tri", "Sine", "Noise"};
@@ -739,10 +777,7 @@ static void inst_panel(int X, int Y, int Wd, int Hd) {
             P.ch[n] = *c;
             snprintf(P.ch[n].name, 24, "%.19s 2", c->name);
             P.ch[n].color = c->color ^ 0x204060;
-            for (int k = 0; k < MAXPAT; k++) {
-                P.pat[k].count[n] = P.pat[k].count[selch];
-                memcpy(P.pat[k].notes[n], P.pat[k].notes[selch], sizeof(P.pat[k].notes[n]));
-            }
+            for (int k = 0; k < MAXPAT; k++) notes_copy(&P, k, n, k, selch);
             selch = n;
         }
     }
@@ -760,31 +795,32 @@ static void inst_panel(int X, int Y, int Wd, int Hd) {
 
 static void view_rack(int X, int Y, int Wd, int Hd) {
     Pattern *pt = &P.pat[curpat];
+    int K = curpat;
     int panelW = 340;
     int gw = Wd - panelW - 10;
     rrect(X, Y, gw, Hd, 10, C_PANEL, C_LINE);
     text(X + 14, Y + 10, "CHANNEL RACK", C_DIM, fSmall);
     char pn[64]; snprintf(pn, sizeof(pn), "%s", pt->name);
     text(X + 120, Y + 7, pn, patColor(curpat), fBold);
-    int bx = X + gw - 360;
-    text(bx, Y + 9, "Length", C_DIM, fNorm);
-    static const int barsOpt[] = {1, 2, 4, 8};
-    for (int i = 0; i < 4; i++) {
-        char b[8]; snprintf(b, sizeof(b), "%d", barsOpt[i]);
-        if (button(bx + 50 + i * 30, Y + 5, 26, 24, b, pt->bars == barsOpt[i])) { begin_edit(); pt->bars = barsOpt[i]; }
-    }
-    hint(bx, Y + 5, 170, 24, "Pattern length in bars");
+    bars_picker(X + gw - 418, Y + 5, K);
     if (button(X + gw - 180, Y + 5, 80, 24, "Clone pat", 0)) {
+        begin_edit();
         int n = pattern_new(&P);
-        if (n >= 0) { begin_edit(); P.pat[n] = *pt; snprintf(P.pat[n].name, 24, "%.18s copy", pt->name); curpat = n; pt = &P.pat[n]; }
+        if (n >= 0) {
+            P.pat[n] = *pt;
+            snprintf(P.pat[n].name, 24, "%.18s copy", pt->name);
+            for (int c = 0; c < MAXCH; c++) if (!notes_copy(&P, n, c, K, c)) { setToast("Note limit reached"); break; }
+            curpat = K = n; pt = &P.pat[n];
+        }
     }
-    if (button(X + gw - 94, Y + 5, 80, 24, "Clear", 0)) { begin_edit(); for (int c = 0; c < MAXCH; c++) pt->count[c] = 0; }
+    if (button(X + gw - 94, Y + 5, 80, 24, "Clear", 0)) { begin_edit(); for (int c = 0; c < MAXCH; c++) notes_clear(&P, K, c); }
 
     int top = Y + 38, avail = Hd - 42;
     int rowH = 30, gap = 4;
     int steps = pt->bars * 16;
     int sx = X + 268, sw = gw - 268 - 14;
     float cw = (float)sw / steps; if (cw > 34) cw = 34;
+    if (pt->bars > 4) { steps = 1; cw = (float)sw; }
     int content = P.nch * (rowH + gap) + 120;
     if (hit(X, top, gw, avail) && in.wheel != 0 && !ctrl()) rackScroll -= (int)(in.wheel * 40);
     if (rackScroll > content - avail) rackScroll = content - avail;
@@ -818,29 +854,66 @@ static void view_rack(int X, int Y, int Wd, int Hd) {
             else preview(c, 60, 100);
         }
         hint(x, y, 140, rowH, "Click: select + audition   Double-click: open piano roll");
-        if (is_complex(pt, c)) {
+        if (is_complex(K, c)) {
             int ww = (int)(cw * steps);
             int hv = hit(sx, y, ww, rowH);
             rrect(sx, y, ww, rowH, 6, hv ? C_PANEL3 : RGB(26, 30, 37), mixc(CC(ch->color), C_BG, 0.5f));
-            draw_mini(pt, c, sx + 4, y + 2, ww - 8, rowH - 4, CC(ch->color));
+            draw_mini(K, c, sx + 4, y + 2, ww - 8, rowH - 4, CC(ch->color));
             if (hv && in.lp && !consumed) { consumed = 1; selch = c; view = 1; }
             hint(sx, y, ww, rowH, "Piano roll pattern - click to edit");
         } else {
             for (int s = 0; s < steps; s++) {
                 int cx = sx + (int)(s * cw), cww = (int)((s + 1) * cw) - (int)(s * cw) - 3;
-                int on = step_on(pt, c, s);
+                int ci = step_cover(K, c, s);
+                int on = ci >= 0;
                 int hv = hit(cx, y, cww + 3, rowH);
-                COLORREF off = ((s / 4) % 2) ? RGB(44, 50, 62) : RGB(56, 63, 78);
-                COLORREF col = on ? CC(ch->color) : (hv ? mixc(off, C_TEXT, 0.15f) : off);
-                rrect(cx, y + 2, cww, rowH - 4, 5, col, s == playStep ? C_WHITE : mixc(col, C_BG, 0.3f));
+                if (on) {
+                    Note *n = &PN(K, c)[ci];
+                    int s0 = n->start / TPS, span = n->len / TPS;
+                    if (s0 + span > steps) span = steps - s0;
+                    if (s == s0) {
+                        int ex = sx + (int)((s0 + span) * cw) - 3;
+                        int playIn = playStep >= s0 && playStep < s0 + span;
+                        COLORREF col = hit(cx, y, ex - cx, rowH) ? mixc(CC(ch->color), C_WHITE, 0.15f) : CC(ch->color);
+                        rrect(cx, y + 2, ex - cx, rowH - 4, 5, col, playIn ? C_WHITE : mixc(col, C_BG, 0.3f));
+                        if (span > 1) fill(ex - 8, y + 9, 3, rowH - 18, mixc(col, C_BG, 0.45f));
+                    }
+                } else {
+                    COLORREF off = ((s / 4) % 2) ? RGB(44, 50, 62) : RGB(56, 63, 78);
+                    COLORREF col = hv ? mixc(off, C_TEXT, 0.15f) : off;
+                    rrect(cx, y + 2, cww, rowH - 4, 5, col, s == playStep ? C_WHITE : mixc(col, C_BG, 0.3f));
+                }
                 if (hv && !consumed) {
-                    if (in.lp) { consumed = 1; begin_edit(); paintOn = !on; active = 50; step_set(pt, c, s, paintOn); if (paintOn) preview(c, 60, 100); }
-                    else if (active == 50 && in.l && on != paintOn) { step_set(pt, c, s, paintOn); }
+                    if (in.lp && in.dbl) {
+                        consumed = 1; begin_edit();
+                        int i = step_cover(K, c, s);
+                        if (i < 0) i = note_add(K, c, s * TPS, TPS, 60, 100);
+                        if (i >= 0) { stretchCh = c; stretchStart = PN(K, c)[i].start; active = 52; }
+                    } else if (in.lp) { consumed = 1; begin_edit(); paintOn = !on; active = 50; step_set(K, c, s, paintOn); if (paintOn) preview(c, 60, 100); }
+                    else if (active == 50 && in.l && on != paintOn) { step_set(K, c, s, paintOn); }
                     if (in.rp) { begin_edit(); active = 51; }
-                    if (active == 51 && in.r) step_set(pt, c, s, 0);
+                    if (active == 51 && in.r) step_set(K, c, s, 0);
                 }
             }
-            hint(sx, y, (int)(cw * steps), rowH, "Left: toggle steps (drag to paint)   Right: erase");
+            if (active == 52 && stretchCh == c) {
+                int ms = (int)((in.mx - sx) / cw);
+                if (ms >= steps) ms = steps - 1;
+                Note *ns = PN(K, c);
+                int idx = -1;
+                for (int i = 0; i < PC(K, c); i++) if (ns[i].start == stretchStart) { idx = i; break; }
+                if (idx >= 0) {
+                    int st0 = stretchStart / TPS;
+                    int span = ms - st0 + 1; if (span < 1) span = 1;
+                    ns[idx].len = span * TPS;
+                    if (!in.l) {
+                        uint32_t e0 = ns[idx].start, e1 = e0 + ns[idx].len;
+                        for (int i = PC(K, c) - 1; i >= 0; i--)
+                            if (PN(K, c)[i].start > e0 && PN(K, c)[i].start < e1) note_remove(&P, K, c, i);
+                    }
+                }
+                snprintf(status, sizeof(status), "Drag right to stretch into one long note");
+            }
+            hint(sx, y, (int)(cw * steps), rowH, "Left: toggle steps (drag to paint)   Double-click + drag: stretch into a long note   Right: erase");
         }
     }
     int y = top + P.nch * (rowH + gap) - rackScroll + 8;
@@ -878,7 +951,10 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
     if (P.nch == 0) { textc(X, Y, Wd, Hd, "Add a channel in the Channel Rack first", C_DIM, fNorm); return; }
     Channel *ch = &P.ch[selch];
     Pattern *pt = &P.pat[curpat];
+    int K = curpat;
     int plen = pt->bars * TPB;
+    int NC = PC(K, selch);
+    Note *NS = PN(K, selch);
     text(X + 14, Y + 10, "PIANO ROLL", C_DIM, fSmall);
     if (button(X + 100, Y + 5, 26, 24, "<", 0)) selch = (selch + P.nch - 1) % P.nch;
     rrect(X + 130, Y + 5, 160, 24, 6, C_PANEL2, CC(ch->color));
@@ -890,20 +966,16 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
     static const char *snapN[] = {"1/4", "1/2", "Step", "Beat"};
     for (int i = 0; i < 4; i++) if (button(x + 40 + i * 48, Y + 5, 44, 24, snapN[i], snapT == snaps[i])) snapT = snaps[i];
     x += 40 + 4 * 48 + 16;
-    if (button(x, Y + 5, 60, 24, "Oct -", 0)) { begin_edit(); for (int i = 0; i < pt->count[selch]; i++) if (pt->notes[selch][i].key >= 12) pt->notes[selch][i].key -= 12; }
-    if (button(x + 64, Y + 5, 60, 24, "Oct +", 0)) { begin_edit(); for (int i = 0; i < pt->count[selch]; i++) if (pt->notes[selch][i].key <= 115) pt->notes[selch][i].key += 12; }
+    if (button(x, Y + 5, 60, 24, "Oct -", 0)) { begin_edit(); for (int i = 0; i < NC; i++) if (NS[i].key >= 12) NS[i].key -= 12; }
+    if (button(x + 64, Y + 5, 60, 24, "Oct +", 0)) { begin_edit(); for (int i = 0; i < NC; i++) if (NS[i].key <= 115) NS[i].key += 12; }
     if (button(x + 128, Y + 5, 76, 24, "Quantize", 0)) {
         begin_edit();
-        for (int i = 0; i < pt->count[selch]; i++) { Note *n = &pt->notes[selch][i]; n->start = (uint16_t)(((n->start + snapT / 2) / snapT) * snapT); if (n->start >= plen) n->start = plen - snapT; }
+        for (int i = 0; i < NC; i++) { Note *n = &NS[i]; n->start = ((n->start + snapT / 2) / snapT) * snapT; if (n->start >= (uint32_t)plen) n->start = plen - snapT; }
     }
-    if (button(x + 208, Y + 5, 60, 24, "Clear", 0)) { begin_edit(); pt->count[selch] = 0; }
+    if (button(x + 208, Y + 5, 60, 24, "Clear", 0)) { begin_edit(); notes_clear(&P, K, selch); NC = 0; }
     x += 290;
-    text(x, Y + 9, "Bars", C_DIM, fNorm);
-    static const int barsOpt[] = {1, 2, 4, 8};
-    for (int i = 0; i < 4; i++) {
-        char b[8]; snprintf(b, sizeof(b), "%d", barsOpt[i]);
-        if (button(x + 38 + i * 30, Y + 5, 26, 24, b, pt->bars == barsOpt[i])) { begin_edit(); pt->bars = barsOpt[i]; plen = pt->bars * TPB; }
-    }
+    bars_picker(x, Y + 5, K);
+    plen = pt->bars * TPB;
 
     int keyW = 64, rulerH = 20, velH = 90;
     int gx = X + keyW + 2, gy = Y + 36 + rulerH, gw = Wd - keyW - 6, gh = Hd - 36 - rulerH - velH - 10;
@@ -921,6 +993,18 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
         } else if (shift()) prScrollX -= (int)(in.wheel * 60);
         else prTop += (int)(in.wheel * 3);
     }
+    static int panX, panY, panAcc;
+    if (hit(X, gy - rulerH, Wd, gh + rulerH + velH + 10) && in.mp && !consumed) { consumed = 1; active = 64; panX = in.mx; panY = in.my; panAcc = 0; }
+    if (active == 64 && in.m) {
+        prScrollX -= in.mx - panX;
+        panAcc += in.my - panY;
+        int rowsMoved = panAcc / keyH;
+        prTop += rowsMoved;
+        panAcc -= rowsMoved * keyH;
+        panX = in.mx; panY = in.my;
+        SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+        snprintf(status, sizeof(status), "Panning");
+    }
     ppt = prZoom / TPS;
     int maxScroll = (int)(plen * ppt) - gw + 40; if (maxScroll < 0) maxScroll = 0;
     if (prScrollX > maxScroll) prScrollX = maxScroll;
@@ -935,7 +1019,9 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
         fill(gx, y, gw, keyH, is_black(k) ? RGB(28, 32, 39) : RGB(36, 41, 50));
         if (k % 12 == 0) line(gx, y + keyH - 1, gx + gw, y + keyH - 1, C_LINE);
     }
-    for (int t = 0; t <= plen; t += TPS) {
+    int t0 = (int)(prScrollX / ppt) / TPS * TPS, t1 = (int)((prScrollX + gw) / ppt) + TPS;
+    if (t1 > plen) t1 = plen;
+    for (int t = t0; t <= t1; t += TPS) {
         int lx = gx + (int)(t * ppt) - prScrollX;
         if (lx < gx - 1 || lx > gx + gw) continue;
         COLORREF lc = t % TPB == 0 ? RGB(90, 100, 120) : t % 16 == 0 ? RGB(60, 68, 82) : RGB(44, 50, 60);
@@ -944,9 +1030,10 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
     }
     int endx = gx + (int)(plen * ppt) - prScrollX;
     if (endx < gx + gw) fill(endx, gy, gx + gw - endx, gh, RGB(16, 18, 22));
-    for (int i = 0; i < pt->count[selch]; i++) {
-        Note *n = &pt->notes[selch][i];
+    for (int i = 0; i < NC; i++) {
+        Note *n = &NS[i];
         int nx = gx + (int)(n->start * ppt) - prScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
+        if (nx > gx + gw || nx + nw < gx) continue;
         int ny = gy + (prTop - n->key) * keyH;
         COLORREF col = mixc(CC(ch->color), C_BG, 0.35f - n->vel / 127.0f * 0.35f);
         rrect(nx, ny, nw, keyH, 4, col, i == prNote && prMode ? C_WHITE : mixc(col, C_BG, 0.5f));
@@ -964,8 +1051,10 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
     // ruler
     fill(gx, gy - rulerH, gw, rulerH, C_PANEL2);
     clip(gx, gy - rulerH, gw, rulerH);
-    for (int b = 0; b < pt->bars; b++) {
-        int lx = gx + (int)(b * TPB * ppt) - prScrollX;
+    int b0 = (int)(prScrollX / ppt / TPB), b1 = (int)((prScrollX + gw) / ppt / TPB) + 1;
+    if (b1 > pt->bars) b1 = pt->bars;
+    for (int b = b0; b < b1; b++) {
+        int lx = gx + (int)((double)b * TPB * ppt) - prScrollX;
         char bb[8]; snprintf(bb, sizeof(bb), "%d", b + 1);
         line(lx, gy - rulerH, lx, gy, C_DIM);
         text(lx + 4, gy - rulerH + 2, bb, C_TEXT, fSmall);
@@ -999,40 +1088,41 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
     if (mk > 127) mk = 127;
     if (hit(gx, gy, gw, gh) && !consumed) {
         int found = -1, edge = 0;
-        for (int i = pt->count[selch] - 1; i >= 0; i--) {
-            Note *n = &pt->notes[selch][i];
+        for (int i = NC - 1; i >= 0; i--) {
+            Note *n = &NS[i];
             int nx = gx + (int)(n->start * ppt) - prScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
             int ny = gy + (prTop - n->key) * keyH;
             if (in.mx >= nx && in.mx < nx + nw && in.my >= ny && in.my < ny + keyH) { found = i; edge = in.mx > nx + nw - 7; break; }
         }
         if (found >= 0) SetCursor(LoadCursor(NULL, edge ? IDC_SIZEWE : IDC_SIZEALL));
-        snprintf(status, sizeof(status), "%s%d   Left: draw / move / resize (drag edge)   Right: delete   Wheel: scroll   Ctrl+wheel: zoom   Shift+wheel: pan",
+        snprintf(status, sizeof(status), "%s%d   Left: draw / move   Drag edge or double-click + drag: stretch   Right: delete   Wheel: scroll   Ctrl+wheel: zoom   Shift+wheel: pan",
                  NOTE_NAMES[mk % 12], mk / 12);
         if (in.lp) {
             consumed = 1;
             begin_edit();
             if (found >= 0) {
                 prNote = found;
-                Note *n = &pt->notes[selch][found];
-                if (edge) { prMode = 2; prPrevKey = -1; }
+                Note *n = &NS[found];
+                if (edge || in.dbl) { prMode = 2; prPrevKey = -1; }
                 else { prMode = 1; prGrab = mt - n->start; prPrevKey = n->key; preview_hold(selch, n->key, n->vel); }
             } else if (mt < plen) {
                 int st = (int)(floor(mt / snapT) * snapT);
-                int idx = note_add(pt, selch, st, lastLen, mk, 100);
+                int idx = note_add(K, selch, st, lastLen, mk, 100);
+                NC = PC(K, selch); NS = PN(K, selch);
                 if (idx >= 0) { prNote = idx; prMode = 1; prGrab = mt - st; prPrevKey = mk; preview_hold(selch, mk, 100); }
             }
             active = 61;
         }
         if (in.rp) { consumed = 1; begin_edit(); active = 62; }
-        if (active == 62 && in.r && found >= 0) note_del(pt, selch, found);
+        if (active == 62 && in.r && found >= 0) { note_remove(&P, K, selch, found); NC = PC(K, selch); }
     }
-    if (active == 61 && in.l && prNote >= 0 && prNote < pt->count[selch]) {
-        Note *n = &pt->notes[selch][prNote];
+    if (active == 61 && in.l && prNote >= 0 && prNote < NC) {
+        Note *n = &NS[prNote];
         if (prMode == 1) {
             double ns = floor((mt - prGrab) / snapT + 0.5) * snapT;
             if (ns < 0) ns = 0;
             if (ns > plen - 1) ns = plen - 1;
-            n->start = (uint16_t)ns;
+            n->start = (uint32_t)ns;
             if (mk != n->key) { preview_off(selch, prPrevKey); n->key = mk; prPrevKey = mk; preview_hold(selch, mk, n->vel); }
         } else if (prMode == 2) {
             double ne = floor(mt / snapT + 0.5) * snapT;
@@ -1043,7 +1133,7 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
         }
     }
     if (active == 61 && !in.l) {
-        if (prMode == 1 && prNote >= 0 && prNote < pt->count[selch]) lastLen = pt->notes[selch][prNote].len;
+        if (prMode == 1 && prNote >= 0 && prNote < NC) lastLen = NS[prNote].len;
         if (prPrevKey >= 0) preview_off(selch, prPrevKey);
         prMode = 0; prNote = -1; prPrevKey = -1;
     }
@@ -1053,9 +1143,10 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
     fill(gx, vy, gw, vh, RGB(22, 25, 31));
     text(X + 10, vy + 4, "Velocity", C_DIM, fSmall);
     clip(gx, vy, gw, vh);
-    for (int i = 0; i < pt->count[selch]; i++) {
-        Note *n = &pt->notes[selch][i];
+    for (int i = 0; i < NC; i++) {
+        Note *n = &NS[i];
         int nx = gx + (int)(n->start * ppt) - prScrollX;
+        if (nx < gx - 4 || nx > gx + gw) continue;
         int bh = (int)(n->vel / 127.0f * (vh - 8));
         fill(nx, vy + vh - bh, 3, bh, CC(ch->color));
         circle(nx + 1, vy + vh - bh, 3, CC(ch->color), C_WHITE);
@@ -1070,8 +1161,8 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
         if (v < 1) v = 1;
         if (v > 127) v = 127;
         float tol = ppt * snapT * 0.5f; if (tol < 4) tol = 4;
-        for (int i = 0; i < pt->count[selch]; i++) {
-            Note *n = &pt->notes[selch][i];
+        for (int i = 0; i < NC; i++) {
+            Note *n = &NS[i];
             int nx = gx + (int)(n->start * ppt) - prScrollX;
             if (fabsf((float)(in.mx - nx)) <= tol) n->vel = v;
         }
@@ -1131,6 +1222,13 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
         } else if (shift()) plScrollX -= (int)(in.wheel * 80);
         else plScrollY -= (int)(in.wheel * 40);
     }
+    static int ppx, ppy;
+    if (hit(px, gy - rulerH, pw, gh + rulerH) && in.mp && !consumed) { consumed = 1; active = 72; ppx = in.mx; ppy = in.my; }
+    if (active == 72 && in.m) {
+        plScrollX -= in.mx - ppx; plScrollY -= in.my - ppy;
+        ppx = in.mx; ppy = in.my;
+        SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+    }
     if (plScrollX < 0) plScrollX = 0;
     int maxY = PLTRACKS * rowH - gh; if (maxY < 0) maxY = 0;
     if (plScrollY > maxY) plScrollY = maxY;
@@ -1148,14 +1246,16 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
     unclip();
 
     int totalBars = slen / TPB + 64;
+    if (plScrollX / plZoom + gw / plZoom + 2 > totalBars) totalBars = (int)(plScrollX / plZoom + gw / plZoom) + 2;
     clip(gx, gy, gw, gh);
     for (int t = 0; t < PLTRACKS; t++) {
         int y = gy + t * rowH - plScrollY;
         fill(gx, y, gw, rowH, t % 2 ? RGB(30, 34, 42) : RGB(34, 38, 47));
     }
-    for (int b = 0; b < totalBars; b++) {
+    int vb0 = (int)(plScrollX / plZoom), vb1 = (int)((plScrollX + gw) / plZoom) + 1;
+    if (vb1 > totalBars) vb1 = totalBars;
+    for (int b = vb0; b < vb1; b++) {
         int lx = gx + (int)(b * plZoom) - plScrollX;
-        if (lx < gx - 2 || lx > gx + gw) continue;
         line(lx, gy, lx, gy + gh, b % 4 == 0 ? RGB(78, 88, 106) : RGB(50, 56, 68));
         if (plZoom > 90) for (int q = 1; q < 4; q++) { int qx = lx + (int)(q * plZoom / 4); line(qx, gy, qx, gy + gh, RGB(40, 45, 55)); }
     }
@@ -1169,7 +1269,7 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
         rrect(cx, cy, cw, rowH - 4, 8, mixc(col, C_BG, 0.55f), col);
         fill(cx + 1, cy + 1, cw - 2, 15, mixc(col, C_BG, 0.25f));
         textl(cx + 6, cy, cw - 8, 16, pt->name, RGB(15, 18, 22), fSmall);
-        draw_mini(pt, -1, cx + 3, cy + 17, cw - 6, rowH - 24, col);
+        if (cx < gx + gw && cx + cw > gx) draw_mini(cl->pat, -1, cx + 3, cy + 17, cw - 6, rowH - 24, col);
     }
     if (slen > 0) {
         int ex = gx + (int)(slen / (double)TPB * plZoom) - plScrollX;
@@ -1182,9 +1282,8 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
     unclip();
     fill(gx, gy - rulerH, gw, rulerH, C_PANEL2);
     clip(gx, gy - rulerH, gw, rulerH);
-    for (int b = 0; b < totalBars; b++) {
+    for (int b = vb0 > 0 ? vb0 - 1 : 0; b < vb1; b++) {
         int lx = gx + (int)(b * plZoom) - plScrollX;
-        if (lx < gx - 30 || lx > gx + gw) continue;
         if (plZoom < 30 && b % 4) continue;
         char bb[8]; snprintf(bb, sizeof(bb), "%d", b + 1);
         line(lx, gy - rulerH + 10, lx, gy, C_DIM);
@@ -1442,6 +1541,7 @@ static void handle_keys(void) {
             int len = (int)strlen(editBuf);
             if (ch == 8) { if (len) editBuf[len - 1] = 0; }
             else if (ch == 13 || ch == 27) { editBuf = NULL; break; }
+            else if (editBuf == barsBuf && (ch < '0' || ch > '9')) continue;
             else if (ch >= 32 && ch < 127 && len < editCap - 1) { editBuf[len] = ch; editBuf[len + 1] = 0; }
         }
         return;
@@ -1510,7 +1610,7 @@ static void frame(void) {
         textc(W / 2 - tw / 2, H - 70, tw, 34, toast, C_TEXT, fBold);
     }
 
-    if (!in.l && !in.r) { gestureUndo = 0; if (active != 60) active = 0; }
+    if (!in.l && !in.r && !in.m) { gestureUndo = 0; if (active != 60) active = 0; }
     if (active == 60 && !in.l) active = 0;
 
     track_history();
@@ -1560,6 +1660,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: SetCapture(h); in.l = 1; in.lp = 1; return 0;
     case WM_LBUTTONDBLCLK: SetCapture(h); in.l = 1; in.lp = 1; in.dbl = 1; return 0;
     case WM_LBUTTONUP: ReleaseCapture(); in.l = 0; in.lr = 1; return 0;
+    case WM_MBUTTONDOWN: SetCapture(h); in.m = 1; in.mp = 1; return 0;
+    case WM_MBUTTONUP: ReleaseCapture(); in.m = 0; return 0;
     case WM_RBUTTONDOWN: SetCapture(h); in.r = 1; in.rp = 1; return 0;
     case WM_RBUTTONUP: ReleaseCapture(); in.r = 0; in.rr = 1; return 0;
     case WM_XBUTTONDOWN:
@@ -1578,7 +1680,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KILLFOCUS:
         memset(in.key, 0, sizeof(in.key));
-        in.l = in.r = 0;
+        in.l = in.r = in.m = 0;
         return 0;
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) { SetCursor(LoadCursor(NULL, IDC_ARROW)); return TRUE; }
@@ -1681,7 +1783,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, LPWSTR cmdline, int show) {
         BitBlt(wdc, 0, 0, W, H, dc, 0, 0, SRCCOPY);
         ReleaseDC(hwnd, wdc);
         update_title();
-        in.lp = in.lr = in.rp = in.rr = in.dbl = 0;
+        in.lp = in.lr = in.rp = in.rr = in.dbl = in.mp = 0;
         in.wheel = 0; in.ntyped = 0;
         memset(in.kp, 0, sizeof(in.kp));
 
