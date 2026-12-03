@@ -1102,6 +1102,7 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
     rrect(X, Y, Wd, Hd, 10, C_PANEL, C_LINE);
     if (P.nch == 0) { textc(X, Y, Wd, Hd, "Add a channel in the Channel Rack first", C_DIM, fNorm); return; }
     Channel *ch = &P.ch[selch];
+    if (ch->spare[0] < 0.5f) ch->spare[0] = 1;
     Pattern *pt = &P.pat[curpat];
     int K = curpat;
     int plen = pt->bars * TPB;
@@ -1355,8 +1356,7 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
 
 
 // pixie: stacked multi-sound piano roll, per-lane key range (stored in Channel.spare: 0=in pixie, 1=lo, 2=hi)
-static float pxZoom = 20;
-static int pxScrollX = 0, pxScrollY = 0;
+static int pxScrollY = 0;
 static int pxCh = -1, pxNote = -1, pxMode = 0, pxPrevKey = -1;
 static double pxGrab;
 static int laneY[MAXCH], laneKH[MAXCH], laneLo[MAXCH], laneHi[MAXCH];
@@ -1372,6 +1372,12 @@ static void set_range(Channel *c, int lo, int hi) {
     if (hi < 0) hi = 0;
     if (hi < lo) hi = lo;
     c->spare[1] = (float)lo; c->spare[2] = (float)hi;
+}
+static void lane_fit(int c) {
+    int lo, hi; lane_range(&P.ch[c], &lo, &hi);
+    Note *ns = PN(curpat, c);
+    for (int i = 0; i < PC(curpat, c); i++) { if (ns[i].key < lo) lo = ns[i].key; if (ns[i].key > hi) hi = ns[i].key; }
+    set_range(&P.ch[c], lo, hi);
 }
 static void key_name(int k, char *out) { sprintf(out, "%s%d", NOTE_NAMES[k % 12], k / 12); }
 
@@ -1409,7 +1415,7 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
 
     int headW = 196, kbW = 30, rulerH = 20;
     int gx = X + headW + kbW + 6, gy = Y + 68 + rulerH, gw = X + Wd - 6 - gx, gh = Y + Hd - 6 - gy;
-    float ppt = pxZoom / TPS;
+    float ppt = prZoom / TPS;
 
     int total = 0, nl = 0;
     for (int c = 0; c < P.nch; c++) {
@@ -1423,33 +1429,33 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
 
     if (hit(X, gy - rulerH, Wd, gh + rulerH) && in.wheel != 0) {
         if (ctrl()) {
-            float old = pxZoom;
-            pxZoom *= in.wheel > 0 ? 1.15f : 1 / 1.15f;
-            if (pxZoom < 4) pxZoom = 4;
-            if (pxZoom > 90) pxZoom = 90;
-            double t = (in.mx - gx + pxScrollX) / (old / TPS);
-            pxScrollX = (int)(t * pxZoom / TPS - (in.mx - gx));
-        } else if (shift()) pxScrollX -= (int)(in.wheel * 60);
+            float old = prZoom;
+            prZoom *= in.wheel > 0 ? 1.15f : 1 / 1.15f;
+            if (prZoom < 4) prZoom = 4;
+            if (prZoom > 90) prZoom = 90;
+            double t = (in.mx - gx + prScrollX) / (old / TPS);
+            prScrollX = (int)(t * prZoom / TPS - (in.mx - gx));
+        } else if (shift()) prScrollX -= (int)(in.wheel * 60);
         else pxScrollY -= (int)(in.wheel * 50);
     }
     static int panX, panY;
     if (hit(X, gy - rulerH, Wd, gh + rulerH) && in.mp && !consumed) { consumed = 1; active = 80; panX = in.mx; panY = in.my; }
     if (active == 80 && in.m) {
-        pxScrollX -= in.mx - panX; pxScrollY -= in.my - panY;
+        prScrollX -= in.mx - panX; pxScrollY -= in.my - panY;
         panX = in.mx; panY = in.my;
         SetCursor(LoadCursor(NULL, IDC_SIZEALL));
     }
-    ppt = pxZoom / TPS;
+    ppt = prZoom / TPS;
     int maxSX = (int)(plen * ppt) - gw + 40; if (maxSX < 0) maxSX = 0;
-    if (pxScrollX > maxSX) pxScrollX = maxSX;
-    if (pxScrollX < 0) pxScrollX = 0;
+    if (prScrollX > maxSX) prScrollX = maxSX;
+    if (prScrollX < 0) prScrollX = 0;
     int maxSY = total - gh; if (maxSY < 0) maxSY = 0;
     if (pxScrollY > maxSY) pxScrollY = maxSY;
     if (pxScrollY < 0) pxScrollY = 0;
 
-    int t0 = (int)(pxScrollX / ppt) / TPS * TPS, t1 = (int)((pxScrollX + gw) / ppt) + TPS;
+    int t0 = (int)(prScrollX / ppt) / TPS * TPS, t1 = (int)((prScrollX + gw) / ppt) + TPS;
     if (t1 > plen) t1 = plen;
-    int endx = gx + (int)(plen * ppt) - pxScrollX;
+    int endx = gx + (int)(plen * ppt) - prScrollX;
 
     for (int c = 0; c < MAXCH; c++) laneY[c] = -100000;
     clip(X + 1, gy, Wd - 2, gh);
@@ -1469,10 +1475,13 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
 
         rrect(X + 8, ly, headW - 4, lh, 8, C_PANEL2, c == selch ? cc : C_LINE);
         fill(X + 12, ly + 6, 4, lh - 12, cc);
-        textl(X + 22, ly + 2, headW - 50, 20, ch->name, C_TEXT, fBold);
+        textl(X + 22, ly + 2, headW - 84, 20, ch->name, c == selch ? C_WHITE : C_TEXT, fBold);
 #define VIS(yy) ((yy) >= gy && (yy) + 18 <= gy + gh)
-        if (VIS(ly + 2) && hit(X + 22, ly + 2, headW - 50, 20) && in.lp && !consumed) { consumed = 1; selch = c; preview(c, (lo + hi) / 2, 100); }
+        if (VIS(ly + 2) && hit(X + 22, ly + 2, headW - 50, 20) && in.lp && !consumed) { consumed = 1; selch = c; if (in.dbl) view = 1; else preview(c, (lo + hi) / 2, 100); }
         if (VIS(ly + 3) && button(X + headW - 26, ly + 3, 20, 18, "x", 0)) { begin_edit(); ch->spare[0] = 0; }
+        if (VIS(ly + 3) && button(X + headW - 58, ly + 3, 30, 18, "Fit", 0)) { begin_edit(); lane_fit(c); }
+        hint(X + headW - 58, ly + 3, 30, 18, "Fit the key range to this sound's notes");
+        hint(X + 22, ly + 2, headW - 84, 20, "Click: select + audition   Double-click: open in Piano Roll");
         hint(X + headW - 26, ly + 3, 20, 18, "Remove lane");
         char kb[8];
         int ry = ly + 24;
@@ -1511,8 +1520,8 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
             if (k % 12 == 0) line(gx, y + kh - 1, gx + gw, y + kh - 1, C_LINE);
         }
         for (int t = t0; t <= t1; t += TPS) {
-            if (t % 16 != 0 && pxZoom < 12) continue;
-            int lx = gx + (int)(t * ppt) - pxScrollX;
+            if (t % 16 != 0 && prZoom < 12) continue;
+            int lx = gx + (int)(t * ppt) - prScrollX;
             line(lx, ly, lx, ly + lh, t % TPB == 0 ? RGB(90, 100, 120) : t % 16 == 0 ? RGB(60, 68, 82) : RGB(44, 50, 60));
         }
         if (endx < gx + gw) fill(endx, ly, gx + gw - endx, lh, RGB(16, 18, 22));
@@ -1522,35 +1531,43 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
             Note *n = &ns[i];
             if (n->key > hi) { above++; continue; }
             if (n->key < lo) { below++; continue; }
-            int nx = gx + (int)(n->start * ppt) - pxScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
+            int nx = gx + (int)(n->start * ppt) - prScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
             if (nx > gx + gw || nx + nw < gx) continue;
             int ny = ly + (hi - n->key) * kh;
             COLORREF col = mixc(cc, C_BG, 0.35f - n->vel / 127.0f * 0.35f);
             if (n->pad0) col = mixc(col, C_WHITE, 0.45f);
             rrect(nx, ny, nw, kh, 3, col, (n->pad0 || (pxCh == c && pxNote == i && pxMode)) ? C_WHITE : mixc(col, C_BG, 0.5f));
         }
-        if (playing && !songmode) { int phx = gx + (int)(uiTick * ppt) - pxScrollX; line(phx, ly, phx, ly + lh, C_WARN); }
+        if (playing && !songmode) { int phx = gx + (int)(uiTick * ppt) - prScrollX; line(phx, ly, phx, ly + lh, C_WARN); }
         clip(X + 1, gy, Wd - 2, gh);
         char mk[24];
-        if (above) { snprintf(mk, sizeof(mk), "%d above", above); text(gx + gw - textw(mk, fSmall) - 6, ly + 1, mk, C_WARN, fSmall); }
-        if (below) { snprintf(mk, sizeof(mk), "%d below", below); text(gx + gw - textw(mk, fSmall) - 6, ly + lh - 14, mk, C_WARN, fSmall); }
+        if (above || below) {
+            if (above) { snprintf(mk, sizeof(mk), "%d above", above); text(gx + gw - textw(mk, fSmall) - 6, ly + 1, mk, C_WARN, fSmall); }
+            if (below) { snprintf(mk, sizeof(mk), "%d below", below); text(gx + gw - textw(mk, fSmall) - 6, ly + lh - 14, mk, C_WARN, fSmall); }
+            int tx = gx + gw - 70;
+            if (hit(tx, ly, 70, lh) && ly >= gy) {
+                snprintf(status, sizeof(status), "Some notes are outside this lane's key range - click the tag to fit");
+                int ty = above ? ly : ly + lh - 15;
+                if (in.lp && !consumed && hit(tx, ty, 70, 15)) { consumed = 1; begin_edit(); lane_fit(c); }
+            }
+        }
     }
     unclip();
 
     fill(gx, gy - rulerH, gw, rulerH, C_PANEL2);
     clip(gx, gy - rulerH, gw, rulerH);
-    int b0 = (int)(pxScrollX / ppt / TPB), b1 = (int)((pxScrollX + gw) / ppt / TPB) + 1;
+    int b0 = (int)(prScrollX / ppt / TPB), b1 = (int)((prScrollX + gw) / ppt / TPB) + 1;
     if (b1 > pt->bars) b1 = pt->bars;
     for (int b = b0; b < b1; b++) {
-        int lx = gx + (int)((double)b * TPB * ppt) - pxScrollX;
+        int lx = gx + (int)((double)b * TPB * ppt) - prScrollX;
         char bb[8]; snprintf(bb, sizeof(bb), "%d", b + 1);
         line(lx, gy - rulerH, lx, gy, C_DIM);
         text(lx + 4, gy - rulerH + 2, bb, C_TEXT, fSmall);
     }
-    if (playing && !songmode) { int phx = gx + (int)(uiTick * ppt) - pxScrollX; tri(phx - 5, gy - 8, phx + 5, gy - 8, phx, gy, C_WARN); }
+    if (playing && !songmode) { int phx = gx + (int)(uiTick * ppt) - prScrollX; tri(phx - 5, gy - 8, phx + 5, gy - 8, phx, gy, C_WARN); }
     unclip();
 
-    double mt = (in.mx - gx + pxScrollX) / ppt;
+    double mt = (in.mx - gx + prScrollX) / ppt;
     if (!consumed && hit(gx, gy, gw, gh) && active == 0) {
         for (int c = 0; c < P.nch; c++) {
             if (laneY[c] < -50000) continue;
@@ -1563,7 +1580,7 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
             for (int i = PC(K, c) - 1; i >= 0; i--) {
                 Note *n = &ns[i];
                 if (n->key != mk) continue;
-                int nx = gx + (int)(n->start * ppt) - pxScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
+                int nx = gx + (int)(n->start * ppt) - prScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
                 if (in.mx >= nx && in.mx < nx + nw) { found = i; edge = in.mx > nx + nw - 7; break; }
             }
             if (found >= 0) SetCursor(LoadCursor(NULL, edge ? IDC_SIZEWE : IDC_SIZEALL));
@@ -1572,7 +1589,7 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
             if (in.lp && shift()) {
                 consumed = 1;
                 if (found >= 0) { begin_edit(); ns[found].pad0 ^= 1; active = 85; }
-                else { active = 83; boxX0 = in.mx + pxScrollX; boxY0 = in.my + pxScrollY; }
+                else { active = 83; boxX0 = in.mx + prScrollX; boxY0 = in.my + pxScrollY; }
             } else if (in.lp && found >= 0 && ns[found].pad0 && sel_count() > 1) {
                 consumed = 1; begin_edit(); selch = c;
                 grp_capture(c, found);
@@ -1602,7 +1619,7 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
         int mk = hi - (in.my - ly) / kh;
         for (int i = PC(K, c) - 1; i >= 0; i--) {
             Note *n = &PN(K, c)[i];
-            int nx = gx + (int)(n->start * ppt) - pxScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
+            int nx = gx + (int)(n->start * ppt) - prScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
             if (n->key == mk && in.mx >= nx && in.mx < nx + nw) { note_remove(&P, K, c, i); break; }
         }
     }
@@ -1613,7 +1630,7 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
         } else if (!in.l) grp_end();
     }
     if (active == 83) {
-        int bx = boxX0 - pxScrollX, by = boxY0 - pxScrollY;
+        int bx = boxX0 - prScrollX, by = boxY0 - pxScrollY;
         clip(gx, gy, gw, gh);
         draw_box(bx, by, in.mx, in.my);
         unclip();
@@ -1625,7 +1642,7 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
                 for (int i = 0; i < PC(K, c); i++) {
                     Note *n = &ns[i];
                     if (n->key < laneLo[c] || n->key > laneHi[c]) continue;
-                    int nx = gx + (int)(n->start * ppt) - pxScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
+                    int nx = gx + (int)(n->start * ppt) - prScrollX, nw = (int)(n->len * ppt); if (nw < 4) nw = 4;
                     int ny = laneY[c] + (laneHi[c] - n->key) * laneKH[c];
                     if (box_hit(bx, by, in.mx, in.my, nx, ny, nw, laneKH[c])) n->pad0 = 1;
                 }
