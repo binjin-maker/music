@@ -228,11 +228,24 @@ void project_sanitize(Project *p) {
         if (cl->pat < 0 || cl->pat >= p->npat || cl->track < 0 || cl->track >= PLTRACKS || cl->bar < 0) { p->clips[i--] = p->clips[--p->nclips]; }
     }
     for (int i = 0; i < NMIX; i++) p->mix[i].name[15] = 0;
+    for (int i = 0; i < MAXSMP; i++) { p->smp[i].file[47] = 0; p->smp[i].name[39] = 0; if (p->smp[i].frames < 0) p->smp[i].frames = 0; }
+    if (p->naclips < 0 || p->naclips > MAXACLIPS) p->naclips = 0;
+    for (int i = 0; i < p->naclips; i++) {
+        AudioClip *a = &p->aclips[i];
+        if (a->smp < 0 || a->smp >= MAXSMP || a->track < 0 || a->track >= PLTRACKS || a->len <= 0 || a->srcOff < 0 || a->start < 0 || !p->smp[a->smp].file[0]) {
+            p->aclips[i--] = p->aclips[--p->naclips]; continue;
+        }
+        if (a->pitch < -24 || a->pitch > 24) a->pitch = 0;
+    }
     for (int t = 0; t < PLTRACKS; t++) p->trackname[t][15] = 0;
 }
 
 int song_len_ticks(const Project *p) {
     int end = 0;
+    for (int i = 0; i < p->naclips; i++) {
+        int e = (int)ceil(p->aclips[i].start + aclip_ticks(p, &p->aclips[i]));
+        if (e > end) end = e;
+    }
     for (int i = 0; i < p->nclips; i++) {
         const Clip *c = &p->clips[i];
         int e = (c->bar + p->pat[c->pat].bars) * TPB;
@@ -269,6 +282,11 @@ static inline float frand(uint32_t *s) {
 }
 
 static double spt(const Project *p) { return SR * 60.0 / (p->bpm * 16.0); }
+double samples_per_tick(const Project *p) { return spt(p); }
+double aclip_ticks(const Project *p, const AudioClip *a) {
+    double rate = pow(2.0, a->pitch / 12.0);
+    return a->len / rate / spt(p);
+}
 
 static Voice *alloc_voice(Engine *e) {
     Voice *best = NULL;
@@ -534,6 +552,7 @@ void engine_render(Engine *e, float *out, int frames) {
     while (done < frames) {
         int n = frames - done; if (n > BLK) n = BLK;
         double sp = spt(p);
+        double tb = e->tick;
         if (e->playing) {
             double L = engine_loop_len(e);
             if (e->tick >= L) e->tick = fmod(e->tick, L);
@@ -551,9 +570,59 @@ void engine_render(Engine *e, float *out, int frames) {
             int m = c->mix;
             float gl = c->vol * (c->pan > 0 ? 1.0f - c->pan : 1.0f);
             float gr = c->vol * (c->pan < 0 ? 1.0f + c->pan : 1.0f);
+            if (c->type == IT_SAMPLE) {
+                int slot = (int)c->spare[3] - 1;
+                const short *d = (slot >= 0 && slot < MAXSMP) ? e->sdata[slot] : NULL;
+                int N = d ? e->sframes[slot] : 0;
+                if (!d || N < 2) { v->active = 0; continue; }
+                float rate = powf(2.0f, (v->key - 60 + (c->tune - 0.5f) * 48.0f) / 12.0f);
+                int hold = c->spare[4] > 0.5f;
+                for (int i = 0; i < n; i++) {
+                    int rel = v->stage == 9 || (hold && v->age >= v->len);
+                    if (rel) { v->env *= 0.9985f; if (v->env < 0.001f) { v->active = 0; break; } }
+                    else { v->env += 0.02f; if (v->env > 1) v->env = 1; }
+                    int j = (int)v->spos;
+                    if (j + 1 >= N) { v->active = 0; break; }
+                    float f = (float)(v->spos - j);
+                    float l = (d[2 * j] * (1 - f) + d[2 * j + 2] * f) / 32768.0f;
+                    float r = (d[2 * j + 1] * (1 - f) + d[2 * j + 3] * f) / 32768.0f;
+                    float g = v->env * v->vel;
+                    bufL[m][i] += l * g * gl; bufR[m][i] += r * g * gr;
+                    v->spos += rate;
+                    v->age++;
+                }
+                continue;
+            }
             for (int i = 0; i < n && v->active; i++) {
                 float s = render_voice(v, c);
                 bufL[m][i] += s * gl; bufR[m][i] += s * gr;
+            }
+        }
+        if (e->playing && e->songmode) {
+            for (int ai = 0; ai < p->naclips; ai++) {
+                AudioClip *a = &p->aclips[ai];
+                if (p->trackmute[a->track]) continue;
+                const short *d = e->sdata[a->smp];
+                int N = e->sframes[a->smp];
+                if (!d || N < 2) continue;
+                double rate = pow(2.0, a->pitch / 12.0);
+                double outLen = a->len / rate;
+                double p0 = (tb - a->start) * sp;
+                if (p0 + n <= 0 || p0 >= outLen) continue;
+                double fi = a->fadeIn * SR, fo = a->fadeOut * SR;
+                for (int i = 0; i < n; i++) {
+                    double pp = p0 + i;
+                    if (pp < 0 || pp >= outLen) continue;
+                    double src = a->reverse ? a->srcOff + a->len - 1 - pp * rate : a->srcOff + pp * rate;
+                    int j = (int)src;
+                    if (j < 0 || j + 1 >= N) continue;
+                    float f = (float)(src - j);
+                    float g = a->gain;
+                    if (fi > 1 && pp < fi) g *= (float)(pp / fi);
+                    if (fo > 1 && outLen - pp < fo) g *= (float)((outLen - pp) / fo);
+                    bufL[0][i] += (d[2 * j] * (1 - f) + d[2 * j + 2] * f) / 32768.0f * g;
+                    bufR[0][i] += (d[2 * j + 1] * (1 - f) + d[2 * j + 3] * f) / 32768.0f * g;
+                }
             }
         }
         int anySolo = 0;
@@ -639,8 +708,9 @@ void engine_render(Engine *e, float *out, int frames) {
     }
 }
 
-float *engine_bounce(Project *p, int songmode, int curpat, int *frames) {
+float *engine_bounce(Project *p, int songmode, int curpat, const short *const *sdata, const int *sframes, int *frames) {
     Engine *e = engine_create(p);
+    for (int i = 0; i < MAXSMP; i++) { e->sdata[i] = sdata ? sdata[i] : NULL; e->sframes[i] = sframes ? sframes[i] : 0; }
     e->songmode = songmode; e->curpat = curpat; e->playing = 1; e->tick = 0;
     double L = engine_loop_len(e);
     int body = (int)(L * spt(p));
@@ -678,7 +748,14 @@ int project_load_blob(Project *out, const void *data, size_t len) {
     if (len < 8) return 0;
     const uint32_t *hd = data;
     if (hd[0] != PROJ_MAGIC) return 0;
-    if (hd[1] == PROJ_VERSION && len == sizeof(Project)) {
+    if (hd[1] == 2 && len == PROJ_V2_SIZE) {
+        memset(out, 0, sizeof(Project));
+        memcpy(out, data, PROJ_V2_SIZE);
+        out->version = PROJ_VERSION;
+        project_sanitize(out);
+        return 1;
+    }
+    if (hd[1] == PROJ_VERSION && len >= sizeof(Project)) {
         memcpy(out, data, sizeof(Project));
         project_sanitize(out);
         return 1;

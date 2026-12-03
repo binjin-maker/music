@@ -11,6 +11,11 @@
 #include <wininet.h>
 #include <commdlg.h>
 #include <shlobj.h>
+#include <shellapi.h>
+#define COBJMACROS
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -403,11 +408,25 @@ static void new_project(void) {
 }
 
 // ---------- file io ----------
-static int save_to(const wchar_t *path, Project *p) {
+typedef struct { char file[48]; short *data; int frames; float *pmin, *pmax; int npk; } SCache;
+static SCache scache[MAXSMP];
+#define PKB 256
+static int save_pcm(const char *file, const short *d, int frames);
+static short *load_pcm(const char *file, int *frames);
+static int save_to(const wchar_t *path, Project *p, int embed) {
     FILE *f = _wfopen(path, L"wb");
     if (!f) return 0;
     p->magic = PROJ_MAGIC; p->version = PROJ_VERSION;
     size_t n = fwrite(p, sizeof(Project), 1, f);
+    if (embed) {
+        for (int s = 0; s < MAXSMP; s++) {
+            if (!p->smp[s].file[0] || !scache[s].data || strcmp(scache[s].file, p->smp[s].file)) continue;
+            fwrite("SMPL", 1, 4, f);
+            fwrite(&s, 4, 1, f);
+            fwrite(&scache[s].frames, 4, 1, f);
+            fwrite(scache[s].data, 4, scache[s].frames, f);
+        }
+    }
     fclose(f);
     return n == 1;
 }
@@ -423,12 +442,25 @@ static int load_from(const wchar_t *path, Project *p) {
     fclose(f);
     static Project tmp;
     int ok = n == (size_t)len && project_load_blob(&tmp, buf, len);
+    if (ok && tmp.version == PROJ_VERSION && (size_t)len > sizeof(Project)) {
+        size_t q = sizeof(Project);
+        unsigned char *b = buf;
+        while (q + 12 <= (size_t)len && !memcmp(b + q, "SMPL", 4)) {
+            int s = *(int *)(b + q + 4), fr = *(int *)(b + q + 8);
+            if (s < 0 || s >= MAXSMP || fr <= 0 || q + 12 + (size_t)fr * 4 > (size_t)len) break;
+            int ex = 0;
+            short *have = load_pcm(tmp.smp[s].file, &ex);
+            if (!have || ex != fr) save_pcm(tmp.smp[s].file, (short *)(b + q + 12), fr);
+            free(have);
+            q += 12 + (size_t)fr * 4;
+        }
+    }
     free(buf);
     if (ok) memcpy(p, &tmp, sizeof(Project));
     return ok;
 }
 static void autosave(void) {
-    save_to(sessionPath, &P);
+    save_to(sessionPath, &P, 0);
     FILE *f = _wfopen(sessionPathTxt, L"wb");
     if (f) { fwrite(curFile, sizeof(wchar_t), wcslen(curFile), f); fclose(f); }
     autosaveDirty = 0;
@@ -452,7 +484,7 @@ static void do_save(int as) {
         if (!file_dialog(1, path, L"Pulse Project (*.pulse)\0*.pulse\0All Files\0*.*\0", L"pulse")) return;
         wcscpy(curFile, path);
     }
-    if (save_to(curFile, &P)) { dirty = 0; setToast("Saved"); }
+    if (save_to(curFile, &P, 1)) { dirty = 0; setToast("Saved"); }
     else setToast("Save failed!");
 }
 static void do_open(void) {
@@ -475,7 +507,9 @@ static void do_export(void) {
     memcpy(&copy, &P, sizeof(Project));
     int frames;
     SetCursor(LoadCursor(NULL, IDC_WAIT));
-    float *buf = engine_bounce(&copy, sm, curpat, &frames);
+    const short *sd[MAXSMP]; int sf[MAXSMP];
+    for (int i = 0; i < MAXSMP; i++) { sd[i] = scache[i].data; sf[i] = scache[i].frames; }
+    float *buf = engine_bounce(&copy, sm, curpat, sd, sf, &frames);
     FILE *f = _wfopen(path, L"wb");
     if (!f) { free(buf); setToast("Export failed"); return; }
     int last = frames;
@@ -497,6 +531,454 @@ static void do_export(void) {
     fclose(f); free(pcm); free(buf);
     char msg[96]; snprintf(msg, sizeof(msg), "Exported %s (%.1fs)", sm ? "song" : "pattern", frames / (double)SR);
     setToast(msg);
+}
+
+
+
+// ---------- library (persists across projects) ----------
+typedef struct { int type; char name[40]; char file[48]; int frames; int nnotes; int spare[4]; } LibEntry;
+#define MAXLIB 512
+static LibEntry lib[MAXLIB];
+static int nlib = 0, libLoaded = 0, libDirty = 0;
+static void lib_save(void) {
+    wchar_t p[MAX_PATH]; swprintf(p, MAX_PATH, L"%ls\\library.idx", dataDir);
+    FILE *f = _wfopen(p, L"wb");
+    if (!f) return;
+    fwrite("PLIB", 1, 4, f); fwrite(&nlib, 4, 1, f); fwrite(lib, sizeof(LibEntry), nlib, f);
+    fclose(f);
+}
+static void lib_load(void) {
+    libLoaded = 1;
+    wchar_t p[MAX_PATH]; swprintf(p, MAX_PATH, L"%ls\\library.idx", dataDir);
+    FILE *f = _wfopen(p, L"rb");
+    if (!f) return;
+    char mg[4]; int n = 0;
+    if (fread(mg, 1, 4, f) == 4 && !memcmp(mg, "PLIB", 4) && fread(&n, 4, 1, f) == 1 && n >= 0 && n <= MAXLIB)
+        nlib = (int)fread(lib, sizeof(LibEntry), n, f);
+    fclose(f);
+    for (int i = 0; i < nlib; i++) { lib[i].name[39] = 0; lib[i].file[47] = 0; }
+}
+static void lib_add_audio(const char *name, const char *file, int frames) {
+    if (!libLoaded) lib_load();
+    for (int i = 0; i < nlib; i++) if (lib[i].type == 0 && !strcmp(lib[i].file, file)) return;
+    if (nlib >= MAXLIB) return;
+    LibEntry *e = &lib[nlib++];
+    memset(e, 0, sizeof(*e));
+    e->type = 0; snprintf(e->name, 40, "%s", name); snprintf(e->file, 48, "%s", file); e->frames = frames;
+    lib_save();
+}
+
+// ---------- samples: cache, decode, import ----------
+static void sample_path(const char *file, wchar_t *out) {
+    wchar_t wf[64];
+    MultiByteToWideChar(CP_UTF8, 0, file, -1, wf, 64);
+    swprintf(out, MAX_PATH, L"%ls\\samples\\%ls", dataDir, wf);
+}
+static int save_pcm(const char *file, const short *d, int frames) {
+    wchar_t p[MAX_PATH];
+    swprintf(p, MAX_PATH, L"%ls\\samples", dataDir);
+    CreateDirectoryW(p, NULL);
+    sample_path(file, p);
+    FILE *f = _wfopen(p, L"wb");
+    if (!f) return 0;
+    fwrite("PSMP", 1, 4, f);
+    fwrite(&frames, 4, 1, f);
+    size_t n = fwrite(d, 4, frames, f);
+    fclose(f);
+    return n == (size_t)frames;
+}
+static short *load_pcm(const char *file, int *frames) {
+    wchar_t p[MAX_PATH];
+    sample_path(file, p);
+    FILE *f = _wfopen(p, L"rb");
+    if (!f) return NULL;
+    char mg[4]; int fr = 0;
+    if (fread(mg, 1, 4, f) != 4 || memcmp(mg, "PSMP", 4) || fread(&fr, 4, 1, f) != 1 || fr <= 0 || fr > 200000000) { fclose(f); return NULL; }
+    short *d = malloc((size_t)fr * 4);
+    if (!d || fread(d, 4, fr, f) != (size_t)fr) { free(d); fclose(f); return NULL; }
+    fclose(f);
+    *frames = fr;
+    return d;
+}
+static void cache_put(int s, const char *file, short *d, int frames) {
+    short *old = scache[s].data; float *o1 = scache[s].pmin, *o2 = scache[s].pmax;
+    SCache nc = {{0}};
+    snprintf(nc.file, sizeof(nc.file), "%s", file);
+    nc.data = d; nc.frames = frames;
+    if (d) {
+        nc.npk = (frames + PKB - 1) / PKB;
+        nc.pmin = malloc(sizeof(float) * nc.npk); nc.pmax = malloc(sizeof(float) * nc.npk);
+        for (int b = 0; b < nc.npk; b++) {
+            float mn = 0, mx = 0;
+            int e = (b + 1) * PKB; if (e > frames) e = frames;
+            for (int i = b * PKB; i < e; i++) {
+                float v = (d[2 * i] + d[2 * i + 1]) / 65536.0f;
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            nc.pmin[b] = mn; nc.pmax[b] = mx;
+        }
+    }
+    EnterCriticalSection(&cs);
+    scache[s] = nc;
+    eng->sdata[s] = d; eng->sframes[s] = d ? frames : 0;
+    LeaveCriticalSection(&cs);
+    if (old && old != d) free(old);
+    free(o1); free(o2);
+}
+static void sync_samples(void) {
+    for (int s = 0; s < MAXSMP; s++) {
+        const char *want = P.smp[s].file;
+        if (!strcmp(scache[s].file, want) && (scache[s].data || !want[0])) continue;
+        if (!strcmp(scache[s].file, want) && !scache[s].data && want[0]) continue;
+        if (!want[0]) { cache_put(s, "", NULL, 0); continue; }
+        int fr = 0;
+        short *d = load_pcm(want, &fr);
+        cache_put(s, want, d, d ? fr : 0);
+    }
+}
+
+static float *resample_to_sr(const float *in, int frames, int ch, int rate, int *outFrames) {
+    double ratio = (double)rate / SR;
+    int of = (int)(frames / ratio);
+    float *o = malloc(sizeof(float) * 2 * (of + 1));
+    for (int i = 0; i < of; i++) {
+        double sp = i * ratio;
+        int j = (int)sp; float f = (float)(sp - j);
+        int j2 = j + 1 < frames ? j + 1 : j;
+        for (int c = 0; c < 2; c++) {
+            int cc = c < ch ? c : 0;
+            o[2 * i + c] = in[j * ch + cc] * (1 - f) + in[j2 * ch + cc] * f;
+        }
+    }
+    *outFrames = of;
+    return o;
+}
+static short *to_pcm16(const float *st, int frames) {
+    short *d = malloc((size_t)frames * 4);
+    for (int i = 0; i < frames * 2; i++) {
+        float v = st[i]; if (v > 1) v = 1; if (v < -1) v = -1;
+        d[i] = (short)(v * 32767);
+    }
+    return d;
+}
+
+static float *decode_wav(const unsigned char *b, size_t len, int *frames, int *ch, int *rate) {
+    if (len < 44 || memcmp(b, "RIFF", 4) || memcmp(b + 8, "WAVE", 4)) return NULL;
+    int fmt = 0, bits = 0; const unsigned char *data = NULL; size_t dlen = 0;
+    size_t p = 12;
+    while (p + 8 <= len) {
+        uint32_t sz = *(const uint32_t *)(b + p + 4);
+        if (!memcmp(b + p, "fmt ", 4) && sz >= 16) {
+            fmt = *(const uint16_t *)(b + p + 8); *ch = *(const uint16_t *)(b + p + 10);
+            *rate = *(const int *)(b + p + 12); bits = *(const uint16_t *)(b + p + 22);
+            if (fmt == 0xFFFE && sz >= 26) fmt = *(const uint16_t *)(b + p + 32);
+        } else if (!memcmp(b + p, "data", 4)) {
+            data = b + p + 8; dlen = sz;
+            if (data + dlen > b + len) dlen = len - (data - b);
+        }
+        p += 8 + sz + (sz & 1);
+    }
+    if (!data || *ch < 1 || *rate < 1000 || (fmt != 1 && fmt != 3)) return NULL;
+    int bps = bits / 8; if (bps < 1) return NULL;
+    int fr = (int)(dlen / (bps * *ch));
+    float *o = malloc(sizeof(float) * (size_t)fr * *ch + 16);
+    for (int i = 0; i < fr * *ch; i++) {
+        const unsigned char *q = data + (size_t)i * bps;
+        float v = 0;
+        if (fmt == 3 && bits == 32) v = *(const float *)q;
+        else if (fmt == 3 && bits == 64) v = (float)*(const double *)q;
+        else if (bits == 8) v = (q[0] - 128) / 128.0f;
+        else if (bits == 16) v = *(const int16_t *)q / 32768.0f;
+        else if (bits == 24) v = ((int32_t)((q[0] << 8) | (q[1] << 16) | (q[2] << 24)) >> 8) / 8388608.0f;
+        else if (bits == 32) v = *(const int32_t *)q / 2147483648.0f;
+        o[i] = v;
+    }
+    *frames = fr;
+    return o;
+}
+
+typedef HRESULT(WINAPI *PMFStartup)(ULONG, DWORD);
+typedef HRESULT(WINAPI *PMFCreateMediaType)(IMFMediaType **);
+typedef HRESULT(WINAPI *PMFCreateSourceReaderFromURL)(LPCWSTR, IMFAttributes *, IMFSourceReader **);
+static float *decode_mf(const wchar_t *path, int *frames, int *ch, int *rate) {
+    static int inited = 0;
+    static PMFCreateMediaType pCreateMT;
+    static PMFCreateSourceReaderFromURL pCreateSR;
+    if (!inited) {
+        inited = -1;
+        HMODULE a = LoadLibraryW(L"mfplat.dll"), b = LoadLibraryW(L"mfreadwrite.dll");
+        if (a && b) {
+            PMFStartup st = (PMFStartup)GetProcAddress(a, "MFStartup");
+            pCreateMT = (PMFCreateMediaType)GetProcAddress(a, "MFCreateMediaType");
+            pCreateSR = (PMFCreateSourceReaderFromURL)GetProcAddress(b, "MFCreateSourceReaderFromURL");
+            CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+            if (st && pCreateMT && pCreateSR && SUCCEEDED(st(MF_VERSION, MFSTARTUP_LITE))) inited = 1;
+        }
+    }
+    if (inited != 1) return NULL;
+    IMFSourceReader *rd = NULL;
+    if (FAILED(pCreateSR(path, NULL, &rd))) return NULL;
+    IMFSourceReader_SetStreamSelection(rd, (DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    IMFSourceReader_SetStreamSelection(rd, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+    IMFMediaType *mt = NULL;
+    pCreateMT(&mt);
+    IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, &MFAudioFormat_Float);
+    HRESULT hr = IMFSourceReader_SetCurrentMediaType(rd, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, mt);
+    IMFMediaType_Release(mt);
+    if (FAILED(hr)) { IMFSourceReader_Release(rd); return NULL; }
+    IMFMediaType *outT = NULL;
+    IMFSourceReader_GetCurrentMediaType(rd, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, &outT);
+    UINT32 c = 2, r = 44100;
+    IMFMediaType_GetUINT32(outT, &MF_MT_AUDIO_NUM_CHANNELS, &c);
+    IMFMediaType_GetUINT32(outT, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &r);
+    IMFMediaType_Release(outT);
+    size_t cap = 1 << 20, n = 0;
+    float *buf = malloc(cap * sizeof(float));
+    for (;;) {
+        DWORD flags = 0; IMFSample *smp = NULL;
+        hr = IMFSourceReader_ReadSample(rd, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, NULL, &flags, NULL, &smp);
+        if (FAILED(hr)) break;
+        if (smp) {
+            IMFMediaBuffer *mb = NULL;
+            if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(smp, &mb))) {
+                BYTE *data; DWORD len;
+                if (SUCCEEDED(IMFMediaBuffer_Lock(mb, &data, NULL, &len))) {
+                    size_t cnt = len / sizeof(float);
+                    if (n + cnt > cap) { while (n + cnt > cap) cap *= 2; buf = realloc(buf, cap * sizeof(float)); }
+                    memcpy(buf + n, data, cnt * sizeof(float));
+                    n += cnt;
+                    IMFMediaBuffer_Unlock(mb);
+                }
+                IMFMediaBuffer_Release(mb);
+            }
+            IMFSample_Release(smp);
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+    }
+    IMFSourceReader_Release(rd);
+    if (!n || !c) { free(buf); return NULL; }
+    *ch = c; *rate = r; *frames = (int)(n / c);
+    return buf;
+}
+
+static short *decode_audio(const wchar_t *path, int *outFrames) {
+    int fr = 0, ch = 0, rate = 0;
+    float *raw = NULL;
+    FILE *f = _wfopen(path, L"rb");
+    if (f) {
+        fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
+        if (len > 44 && len < 1500L * 1024 * 1024) {
+            unsigned char *b = malloc(len);
+            if (b && fread(b, 1, len, f) == (size_t)len) raw = decode_wav(b, len, &fr, &ch, &rate);
+            free(b);
+        }
+        fclose(f);
+    }
+    if (!raw) raw = decode_mf(path, &fr, &ch, &rate);
+    if (!raw || fr <= 0) { free(raw); return NULL; }
+    int of;
+    float *st = resample_to_sr(raw, fr, ch, rate, &of);
+    free(raw);
+    short *d = to_pcm16(st, of);
+    free(st);
+    *outFrames = of;
+    return d;
+}
+
+static int slot_used(int s) {
+    for (int c = 0; c < P.nch; c++) if (P.ch[c].type == IT_SAMPLE && (int)P.ch[c].spare[3] - 1 == s) return 1;
+    for (int i = 0; i < P.naclips; i++) if (P.aclips[i].smp == s) return 1;
+    for (int u = 0; u < uCount; u++) {
+        Project *up = ustack[(uTop - 1 - u + NUNDO * 2) % NUNDO];
+        if (up && !strcmp(up->smp[s].file, P.smp[s].file)) {
+            for (int c = 0; c < up->nch; c++) if (up->ch[c].type == IT_SAMPLE && (int)up->ch[c].spare[3] - 1 == s) return 1;
+            for (int i = 0; i < up->naclips; i++) if (up->aclips[i].smp == s) return 1;
+        }
+    }
+    return 0;
+}
+static int new_slot(const char *name, short *d, int frames) {
+    int s = -1;
+    for (int i = 0; i < MAXSMP; i++) if (!P.smp[i].file[0]) { s = i; break; }
+    if (s < 0) for (int i = 0; i < MAXSMP; i++) if (!slot_used(i)) { s = i; break; }
+    if (s < 0) { setToast("Sample limit reached (64)"); free(d); return -1; }
+    char file[48];
+    snprintf(file, sizeof(file), "s%08lx%04x%02d.pcm", (unsigned long)GetTickCount(), (unsigned)(rand() & 0xFFFF), s);
+    if (!save_pcm(file, d, frames)) { setToast("Couldn't write sample to disk"); free(d); return -1; }
+    snprintf(P.smp[s].file, 48, "%s", file);
+    snprintf(P.smp[s].name, 40, "%s", name);
+    P.smp[s].frames = frames;
+    cache_put(s, file, d, frames);
+    lib_add_audio(name, file, frames);
+    return s;
+}
+static int slot_from_file(const char *file, const char *name, int frames) {
+    for (int i = 0; i < MAXSMP; i++) if (!strcmp(P.smp[i].file, file)) return i;
+    int s = -1;
+    for (int i = 0; i < MAXSMP; i++) if (!P.smp[i].file[0]) { s = i; break; }
+    if (s < 0) for (int i = 0; i < MAXSMP; i++) if (!slot_used(i)) { s = i; break; }
+    if (s < 0) { setToast("Sample limit reached (64)"); return -1; }
+    snprintf(P.smp[s].file, 48, "%s", file);
+    snprintf(P.smp[s].name, 40, "%s", name);
+    P.smp[s].frames = frames;
+    return s;
+}
+
+static int impOpen = 0, impFrames = 0;
+static short *impData = NULL;
+static char impName[40];
+static wchar_t dropPath[MAX_PATH];
+static int dropPending = 0;
+static int aSel = -1;
+
+static void import_file(const wchar_t *path) {
+    SetCursor(LoadCursor(NULL, IDC_WAIT));
+    int fr = 0;
+    short *d = decode_audio(path, &fr);
+    if (!d) { setToast("Couldn't read that audio file"); return; }
+    free(impData);
+    impData = d; impFrames = fr;
+    const wchar_t *base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    WideCharToMultiByte(CP_UTF8, 0, base, -1, impName, sizeof(impName), NULL, NULL);
+    impName[sizeof(impName) - 1] = 0;
+    char *dot = strrchr(impName, '.'); if (dot) *dot = 0;
+    impOpen = 1;
+}
+static void do_import(void) {
+    wchar_t path[MAX_PATH] = L"";
+    if (!file_dialog(0, path, L"Audio (*.wav;*.mp3;*.m4a;*.aac;*.flac;*.wma)\0*.wav;*.mp3;*.m4a;*.aac;*.flac;*.wma\0All Files\0*.*\0", NULL)) return;
+    import_file(path);
+}
+static int add_sampler(int slot, const char *name) {
+    int n = channel_add(&P, 0);
+    if (n < 0) { setToast("Channel limit reached"); return -1; }
+    Channel *c = &P.ch[n];
+    c->type = IT_SAMPLE;
+    snprintf(c->name, 24, "%s", name);
+    c->spare[3] = (float)(slot + 1);
+    c->spare[4] = 0;
+    c->tune = 0.5f; c->vol = 0.8f;
+    return n;
+}
+static void place_slot(int slot, const char *impName, int impFrames, int asTrack) {
+    if (!asTrack) {
+        int n = add_sampler(slot, impName);
+        if (n < 0) return;
+        note_add(curpat, n, 0, TPS, 60, 100);
+        selch = n; view = 0;
+        preview(n, 60, 100);
+        setToast("Added as a sound - place it with steps or the piano roll");
+    } else {
+        if (P.naclips >= MAXACLIPS) { setToast("Track clip limit reached"); return; }
+        int tr = 0;
+        for (int t = 0; t < PLTRACKS; t++) {
+            int used = 0;
+            for (int i = 0; i < P.nclips; i++) if (P.clips[i].track == t) used = 1;
+            for (int i = 0; i < P.naclips; i++) if (P.aclips[i].track == t) used = 1;
+            if (!used) { tr = t; break; }
+        }
+        AudioClip *a = &P.aclips[P.naclips];
+        memset(a, 0, sizeof(*a));
+        a->track = tr; a->smp = slot; a->start = 0; a->srcOff = 0; a->len = impFrames; a->gain = 1;
+        aSel = P.naclips++;
+        snprintf(P.trackname[tr], 16, "%.15s", impName);
+        songmode = 1; view = 2; cmdSeek = 0;
+        setToast("Added as a track in the Playlist (plays in SONG mode)");
+    }
+}
+static void import_as(int asTrack) {
+    if (!impData) return;
+    push_undo();
+    short *d = impData; impData = NULL;
+    int slot = new_slot(impName, d, impFrames);
+    impOpen = 0;
+    if (slot < 0) return;
+    place_slot(slot, impName, impFrames, asTrack);
+}
+static void import_overlay(void) {
+    if (!impOpen) return;
+    fill(0, 0, W, H, RGB(8, 9, 12));
+    int bw = 520, bh = 190, bx = W / 2 - bw / 2, by = H / 2 - bh / 2;
+    rrect(bx, by, bw, bh, 14, C_PANEL, C_ACC);
+    text(bx + 20, by + 16, "IMPORT AUDIO", C_DIM, fSmall);
+    textl(bx + 20, by + 34, bw - 40, 26, impName, C_TEXT, fBig);
+    char info[64]; snprintf(info, sizeof(info), "%.1f seconds", impFrames / (double)SR);
+    text(bx + 20, by + 64, info, C_DIM, fNorm);
+    int w = (bw - 60) / 2;
+    if (button(bx + 20, by + 96, w, 50, "As Sound", 0)) import_as(0);
+    hint(bx + 20, by + 96, w, 50, "A sampler instrument - play it with steps / piano roll, pitch follows the keys");
+    if (button(bx + 40 + w, by + 96, w, 50, "As Track", 0)) import_as(1);
+    hint(bx + 40 + w, by + 96, w, 50, "Full audio in the Playlist, plays along with your song - cut, trim, fade, pitch, reverse");
+    textc(bx, by + 152, bw, 20, "Sound = play it with notes      Track = soundtrack in the playlist", C_DIM, fSmall);
+    if (button(bx + bw - 80, by + 12, 64, 24, "Cancel", 0)) { impOpen = 0; free(impData); impData = NULL; }
+}
+
+// audio clip helpers
+static double spt_ui(void) { return samples_per_tick(&P); }
+static void aclip_split(int i, double T) {
+    if (P.naclips >= MAXACLIPS) { setToast("Track clip limit reached"); return; }
+    AudioClip *a = &P.aclips[i];
+    double rate = pow(2.0, a->pitch / 12.0);
+    int k = (int)((T - a->start) * spt_ui() * rate);
+    if (k <= 64 || k >= a->len - 64) return;
+    AudioClip b = *a;
+    int L = a->len;
+    if (!a->reverse) { b.srcOff = a->srcOff + k; b.len = L - k; a->len = k; }
+    else { b.srcOff = a->srcOff; b.len = L - k; a->srcOff = a->srcOff + L - k; a->len = k; }
+    b.start = (int32_t)T;
+    a->fadeOut = 0; b.fadeIn = 0;
+    P.aclips[P.naclips++] = b;
+}
+static void aclip_to_sound(int i) {
+    AudioClip *a = &P.aclips[i];
+    SCache *sc = &scache[a->smp];
+    if (!sc->data) { setToast("Sample data missing"); return; }
+    int len = a->len;
+    if (a->srcOff + len > sc->frames) len = sc->frames - a->srcOff;
+    if (len < 2) return;
+    short *d = malloc((size_t)len * 4);
+    for (int j = 0; j < len; j++) {
+        int src = a->reverse ? a->srcOff + len - 1 - j : a->srcOff + j;
+        for (int c = 0; c < 2; c++) {
+            float v = sc->data[2 * src + c] * a->gain;
+            if (v > 32767) v = 32767;
+            if (v < -32768) v = -32768;
+            d[2 * j + c] = (short)v;
+        }
+    }
+    char nm[40]; snprintf(nm, sizeof(nm), "%.30s slice", P.smp[a->smp].name);
+    int slot = new_slot(nm, d, len);
+    if (slot < 0) return;
+    int n = add_sampler(slot, nm);
+    if (n < 0) return;
+    P.ch[n].tune = 0.5f + a->pitch / 48.0f;
+    note_add(curpat, n, 0, TPS, 60, 100);
+    selch = n;
+    setToast("Slice is now a sound in the Channel Rack");
+}
+static void draw_wave(int s, int x, int y, int w, int h, int srcOff, int len, int reverse, COLORREF col) {
+    SCache *sc = &scache[s];
+    if (!sc->data || len <= 0 || w <= 0) return;
+    RECT cr; GetClipBox(dc, &cr);
+    int mid = y + h / 2;
+    for (int px = 0; px < w; px++) {
+        if (x + px < cr.left || x + px > cr.right) continue;
+        double a0 = (double)px / w * len, a1 = (double)(px + 1) / w * len;
+        int s0, s1;
+        if (!reverse) { s0 = srcOff + (int)a0; s1 = srcOff + (int)a1; }
+        else { s0 = srcOff + len - 1 - (int)a1; s1 = srcOff + len - 1 - (int)a0; }
+        int b0 = s0 / PKB, b1 = s1 / PKB;
+        if (b0 < 0) b0 = 0;
+        if (b1 >= sc->npk) b1 = sc->npk - 1;
+        float mn = 0, mx = 0;
+        for (int b = b0; b <= b1; b++) { if (sc->pmin[b] < mn) mn = sc->pmin[b]; if (sc->pmax[b] > mx) mx = sc->pmax[b]; }
+        int y0 = mid - (int)(mx * h / 2), y1 = mid - (int)(mn * h / 2);
+        if (y1 <= y0) y1 = y0 + 1;
+        fill(x + px, y0, 1, y1 - y0, col);
+    }
 }
 
 // ---------- updater ----------
@@ -682,7 +1164,7 @@ static int paintOn = 0;
 static int stretchCh = -1;
 static uint32_t stretchStart = 0;
 
-static const char *TYPE_NAMES[] = {"Synth", "Kick", "Snare", "Hat", "Open Hat", "Clap", "Tom", "808"};
+static const char *TYPE_NAMES[] = {"Synth", "Kick", "Snare", "Hat", "Open Hat", "Clap", "Tom", "808", "Sample"};
 static const char *WAVE_NAMES[] = {"Saw", "Square", "Tri", "Sine", "Noise"};
 
 static void inst_panel(int X, int Y, int Wd, int Hd) {
@@ -745,6 +1227,29 @@ static void inst_panel(int X, int Y, int Wd, int Hd) {
         knob(2009, kx + sp * 2, y + 18, 16, &c->s, 0, 1, 0.7f, "Sustain", "Sustain level");
         knob(2010, kx + sp * 3, y + 18, 16, &c->r, 0.005f, 3, 0.15f, "Release", "Release (s)");
         y += 58;
+    } else if (c->type == IT_SAMPLE) {
+        int slot = (int)c->spare[3] - 1;
+        text(X + 14, y, "SAMPLE", C_DIM, fSmall);
+        if (slot >= 0 && slot < MAXSMP) {
+            textl(X + 80, y - 3, Wd - 94, 18, P.smp[slot].name, CC(c->color), fNorm);
+            y += 18;
+            rrect(X + 12, y, Wd - 24, 54, 6, RGB(16, 18, 22), C_LINE);
+            if (scache[slot].data) draw_wave(slot, X + 14, y + 2, Wd - 28, 50, 0, scache[slot].frames, 0, CC(c->color));
+            else textc(X + 12, y, Wd - 24, 54, "Sample file missing", C_HOT, fNorm);
+            y += 60;
+        }
+        int kx = X + 40;
+        float before = c->tune;
+        knob(2014, kx, y + 18, 18, &c->tune, 0, 1, 0.5f, "Pitch", "Pitch");
+        if (c->tune != before) c->tune = 0.5f + roundf((c->tune - 0.5f) * 48) / 48.0f;
+        char pb[24]; snprintf(pb, sizeof(pb), "%+d st", (int)roundf((c->tune - 0.5f) * 48));
+        textc(kx - 30, y + 52, 60, 14, pb, C_ACC, fSmall);
+        if (button(X + 90, y + 6, 76, 26, "One-shot", c->spare[4] < 0.5f)) { begin_edit(); c->spare[4] = 0; }
+        hint(X + 90, y + 6, 76, 26, "Plays the whole sample every hit");
+        if (button(X + 170, y + 6, 60, 26, "Hold", c->spare[4] >= 0.5f)) { begin_edit(); c->spare[4] = 1; }
+        hint(X + 170, y + 6, 60, 26, "Stops when the note ends - note length = how much plays");
+        if (button(X + Wd - 90, y + 6, 76, 26, "Audition", 0)) preview(selch, 60, 110);
+        y += 70;
     } else {
         text(X + 14, y, "DRUM", C_DIM, fSmall);
         y += 18;
@@ -1087,6 +1592,121 @@ static int box_hit(int bx0, int by0, int bx1, int by1, int x, int y, int w, int 
     return x < bx1 && x + w > bx0 && y < by1 && y + h > by0;
 }
 
+
+static void lib_save_notes(void) {
+    if (!libLoaded) lib_load();
+    int saveView = view;
+    if (view != 1 && view != 4) view = 1;
+    int n = 0;
+    uint32_t mn = 0xFFFFFFFFu;
+    static ClipNote tmp[MAXGRP];
+    for (int c = 0; c < P.nch; c++) {
+        if (!in_scope(c)) continue;
+        Note *ns = PN(curpat, c);
+        for (int i = 0; i < PC(curpat, c) && n < MAXGRP; i++) {
+            if (!ns[i].pad0) continue;
+            tmp[n++] = (ClipNote){(short)c, ns[i].start, ns[i].len, ns[i].key, ns[i].vel};
+            if (ns[i].start < mn) mn = ns[i].start;
+        }
+    }
+    view = saveView;
+    if (!n) { setToast("Select notes first (Shift+drag), then save them to the Library"); return; }
+    if (nlib >= MAXLIB) { setToast("Library is full"); return; }
+    for (int i = 0; i < n; i++) tmp[i].start -= mn;
+    char file[48]; snprintf(file, sizeof(file), "n%08lx%04x.notes", (unsigned long)GetTickCount(), (unsigned)(rand() & 0xFFFF));
+    wchar_t p[MAX_PATH];
+    swprintf(p, MAX_PATH, L"%ls\\samples", dataDir); CreateDirectoryW(p, NULL);
+    sample_path(file, p);
+    FILE *f = _wfopen(p, L"wb");
+    if (!f) { setToast("Couldn't write to the Library"); return; }
+    fwrite("PNOT", 1, 4, f); fwrite(&n, 4, 1, f); fwrite(tmp, sizeof(ClipNote), n, f);
+    fclose(f);
+    LibEntry *e = &lib[nlib++];
+    memset(e, 0, sizeof(*e));
+    e->type = 1; e->nnotes = n; snprintf(e->file, 48, "%s", file);
+    snprintf(e->name, 40, "%.20s notes %d", P.ch[selch < P.nch ? selch : 0].name, nlib);
+    lib_save();
+    char b[64]; snprintf(b, sizeof(b), "Saved %d notes to the Library", n); setToast(b);
+}
+static void lib_use_notes(LibEntry *e) {
+    if (!P.nch) { setToast("Add a sound first"); return; }
+    wchar_t p[MAX_PATH]; sample_path(e->file, p);
+    FILE *f = _wfopen(p, L"rb");
+    if (!f) { setToast("Notes file missing"); return; }
+    char mg[4]; int n = 0;
+    if (fread(mg, 1, 4, f) == 4 && !memcmp(mg, "PNOT", 4) && fread(&n, 4, 1, f) == 1 && n > 0 && n <= MAXGRP) {
+        cbN = (int)fread(cbuf, sizeof(ClipNote), n, f);
+        cbPat = -1; cbMin = 0;
+    }
+    fclose(f);
+    if (!cbN) { setToast("Notes file is empty"); return; }
+    int single = 1;
+    for (int i = 1; i < cbN; i++) if (cbuf[i].ch != cbuf[0].ch) single = 0;
+    view = single ? 1 : 4;
+    sel_paste();
+}
+static void lib_use_audio(LibEntry *e, int asTrack) {
+    wchar_t p[MAX_PATH]; sample_path(e->file, p);
+    if (GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES) { setToast("Audio file missing from the Library folder"); return; }
+    push_undo();
+    int slot = slot_from_file(e->file, e->name, e->frames);
+    if (slot < 0) return;
+    sync_samples();
+    place_slot(slot, e->name, e->frames, asTrack);
+}
+static int libScroll[2];
+static void view_library(int X, int Y, int Wd, int Hd) {
+    if (!libLoaded) lib_load();
+    if (libDirty && editBuf == NULL) { lib_save(); libDirty = 0; }
+    int cw = (Wd - 10) / 2;
+    for (int col = 0; col < 2; col++) {
+        int x = X + col * (cw + 10);
+        rrect(x, Y, cw, Hd, 10, C_PANEL, C_LINE);
+        text(x + 14, Y + 10, col == 0 ? "LIBRARY - AUDIO" : "LIBRARY - NOTES", col == 0 ? RGB(94, 234, 212) : C_HOT, fSmall);
+        if (col == 0 && button(x + cw - 130, Y + 5, 118, 24, "Import Audio...", 0)) do_import();
+        if (col == 1) textl(x + 150, Y + 4, cw - 160, 24, "Select notes in Piano Roll / Pixie and press Ctrl+L", C_DIM, fSmall);
+        int ly = Y + 38, lh = Hd - 44;
+        if (hit(x, ly, cw, lh) && in.wheel) libScroll[col] -= (int)(in.wheel * 40);
+        int cnt = 0;
+        for (int i = 0; i < nlib; i++) if (lib[i].type == col) cnt++;
+        int mx = cnt * 46 - lh; if (mx < 0) mx = 0;
+        if (libScroll[col] > mx) libScroll[col] = mx;
+        if (libScroll[col] < 0) libScroll[col] = 0;
+        if (!cnt) textc(x, ly + 20, cw, 30, col == 0 ? "Imported audio shows up here" : "Saved note clips show up here", C_DIM, fNorm);
+        clip(x + 1, ly, cw - 2, lh);
+        int k = 0;
+        for (int i = 0; i < nlib; i++) {
+            LibEntry *e = &lib[i];
+            if (e->type != col) continue;
+            int ry = ly + k * 46 - libScroll[col];
+            k++;
+            if (ry + 42 < ly || ry > ly + lh) continue;
+            rrect(x + 8, ry, cw - 16, 42, 8, C_PANEL2, C_LINE);
+            int vis = ry >= ly && ry + 42 <= ly + lh;
+            if (vis) { if (editBuf != e->name && hit(x + 16, ry + 8, cw - 330, 26) && in.lp) libDirty = 1; textfield(1000 + i, x + 16, ry + 8, cw - 330, 26, e->name, 40, fBold, C_TEXT); }
+            else textl(x + 22, ry + 8, cw - 330, 26, e->name, C_TEXT, fBold);
+            char inf[32];
+            if (col == 0) snprintf(inf, sizeof(inf), "%.1fs", e->frames / (double)SR);
+            else snprintf(inf, sizeof(inf), "%d notes", e->nnotes);
+            text(x + cw - 306, ry + 13, inf, C_DIM, fSmall);
+            if (!vis) continue;
+            int bx = x + cw - 240;
+            if (col == 0) {
+                if (button(bx, ry + 8, 70, 26, "Sound", 0)) lib_use_audio(e, 0);
+                if (button(bx + 74, ry + 8, 70, 26, "Track", 0)) lib_use_audio(e, 1);
+            } else {
+                if (button(bx, ry + 8, 144, 26, "Paste into pattern", 0)) lib_use_notes(e);
+            }
+            if (button(bx + 150, ry + 8, 74, 26, "Remove", 0)) {
+                memmove(&lib[i], &lib[i + 1], sizeof(LibEntry) * (nlib - i - 1));
+                nlib--; lib_save();
+                break;
+            }
+        }
+        unclip();
+    }
+}
+
 // piano roll
 static float prZoom = 26;
 static int prTop = 84;
@@ -1327,6 +1947,8 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
     int vy = gy + gh + 6, vh = velH;
     fill(gx, vy, gw, vh, RGB(22, 25, 31));
     text(X + 10, vy + 4, "Velocity", C_DIM, fSmall);
+    if (button(X + 6, vy + 40, 58, 24, "Save sel", 0)) lib_save_notes();
+    hint(X + 6, vy + 40, 58, 24, "Save the selected notes to the Library (Ctrl+L) - reuse them in any project");
     clip(gx, vy, gw, vh);
     for (int i = 0; i < NC; i++) {
         Note *n = &NS[i];
@@ -1393,6 +2015,7 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
     for (int i = 0; i < 4; i++) if (button(x + 40 + i * 48, Y + 5, 44, 24, snapN[i], snapT == snaps[i])) snapT = snaps[i];
     bars_picker(x + 250, Y + 5, K);
     int plen = pt->bars * TPB;
+    if (button(X + Wd - 330, Y + 5, 132, 24, "Save sel to Library", 0)) lib_save_notes();
     if (button(X + Wd - 190, Y + 5, 84, 24, "Add all", 0)) { begin_edit(); for (int c = 0; c < P.nch; c++) P.ch[c].spare[0] = 1; }
     if (button(X + Wd - 100, Y + 5, 86, 24, "Remove all", 0)) { begin_edit(); for (int c = 0; c < P.nch; c++) P.ch[c].spare[0] = 0; }
 
@@ -1719,6 +2342,9 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
     text(px + 100, Y + 9, sl, songmode ? C_ACC : C_DIM, fNorm);
     int headW = 130, rulerH = 22, rowH = 44;
     int gx = px + headW + 4, gy = Y + 36 + rulerH, gw = pw - headW - 10, gh = Hd - 36 - rulerH - 6;
+    if (aSel >= P.naclips) aSel = -1;
+    int propH = aSel >= 0 ? 76 : 0;
+    gh -= propH;
     if (hit(px, gy - rulerH, pw, gh + rulerH) && in.wheel != 0) {
         if (ctrl()) {
             float old = plZoom;
@@ -1779,6 +2405,24 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
         textl(cx + 6, cy, cw - 8, 16, pt->name, RGB(15, 18, 22), fSmall);
         if (cx < gx + gw && cx + cw > gx) draw_mini(cl->pat, -1, cx + 3, cy + 17, cw - 6, rowH - 24, col);
     }
+    for (int i = 0; i < P.naclips; i++) {
+        AudioClip *a = &P.aclips[i];
+        int cx = gx + (int)(a->start / (double)TPB * plZoom) - plScrollX;
+        int cw = (int)(aclip_ticks(&P, a) / TPB * plZoom); if (cw < 3) cw = 3;
+        if (cx > gx + gw || cx + cw < gx) continue;
+        int cy = gy + a->track * rowH - plScrollY + 2, ch = rowH - 4;
+        COLORREF col = RGB(94, 234, 212);
+        if (P.trackmute[a->track]) col = mixc(col, C_BG, 0.6f);
+        rrect(cx, cy, cw, ch, 8, mixc(col, C_BG, 0.72f), i == aSel ? C_WHITE : col);
+        fill(cx + 1, cy + 1, cw - 2, 14, mixc(col, C_BG, 0.3f));
+        char nm[72];
+        snprintf(nm, sizeof(nm), "%s%s%s", P.smp[a->smp].name, a->reverse ? "  [rev]" : "", a->pitch != 0 ? "  [pitch]" : "");
+        textl(cx + 6, cy, cw - 8, 15, nm, RGB(12, 20, 20), fSmall);
+        draw_wave(a->smp, cx + 1, cy + 16, cw - 2, ch - 18, a->srcOff, a->len, a->reverse, mixc(col, C_WHITE, 0.1f));
+        double fpx = SR * plZoom / TPB / spt_ui();
+        if (a->fadeIn > 0) { int fw = (int)(a->fadeIn * fpx); if (fw > cw) fw = cw; line(cx, cy + ch, cx + fw, cy + 15, C_WARN); }
+        if (a->fadeOut > 0) { int fw = (int)(a->fadeOut * fpx); if (fw > cw) fw = cw; line(cx + cw - fw, cy + 15, cx + cw, cy + ch, C_WARN); }
+    }
     if (slen > 0) {
         int ex = gx + (int)(slen / (double)TPB * plZoom) - plScrollX;
         line(ex, gy, ex, gy + gh, C_HOT);
@@ -1815,7 +2459,40 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
     int mtk = (in.my - gy + plScrollY) / rowH;
     if (mtk < 0) mtk = 0;
     if (mtk >= PLTRACKS) mtk = PLTRACKS - 1;
+    double mtick = mb * TPB;
+    static AudioClip aOrig;
+    static double aGrab;
+    static int aMode = 0;
     if (hit(gx, gy, gw, gh) && !consumed) {
+        int af = -1, aedge = 0;
+        for (int i = P.naclips - 1; i >= 0; i--) {
+            AudioClip *a = &P.aclips[i];
+            if (a->track != mtk) continue;
+            int cx = gx + (int)(a->start / (double)TPB * plZoom) - plScrollX;
+            int cw = (int)(aclip_ticks(&P, a) / TPB * plZoom); if (cw < 3) cw = 3;
+            if (in.mx >= cx && in.mx < cx + cw) { af = i; aedge = in.mx < cx + 7 ? 1 : (in.mx > cx + cw - 7 ? 2 : 0); break; }
+        }
+        if (af >= 0) {
+            SetCursor(LoadCursor(NULL, aedge ? IDC_SIZEWE : IDC_SIZEALL));
+            snprintf(status, sizeof(status), "Track clip   Drag: move (Shift = fine)   Drag edges: trim   Alt+click: cut here   Right: delete");
+            if (in.lp) {
+                consumed = 1; begin_edit(); aSel = af;
+                if (GetKeyState(VK_MENU) < 0) {
+                    double T = floor(mtick / TPS + 0.5) * TPS;
+                    aclip_split(af, T);
+                } else {
+                    aOrig = P.aclips[af]; aGrab = mtick - aOrig.start; aMode = aedge ? 1 + aedge : 1;
+                    active = 73;
+                }
+            }
+            if (in.rp) {
+                consumed = 1; begin_edit();
+                P.aclips[af] = P.aclips[--P.naclips];
+                if (aSel == af) aSel = -1; else if (aSel == P.naclips) aSel = af;
+            }
+            goto plDone;
+        }
+        if (in.lp) aSel = -1;
         int found = -1;
         for (int i = P.nclips - 1; i >= 0; i--) {
             Clip *cl = &P.clips[i];
@@ -1837,6 +2514,39 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
         if (in.rp) { consumed = 1; begin_edit(); active = 71; }
         if (active == 71 && in.r && found >= 0) { P.clips[found] = P.clips[--P.nclips]; }
     }
+plDone:
+    if (active == 73 && in.l && aSel >= 0 && aSel < P.naclips) {
+        AudioClip *a = &P.aclips[aSel];
+        int snap = shift() ? 1 : TPS;
+        double sp = spt_ui(), rate = pow(2.0, aOrig.pitch / 12.0);
+        int N = scache[aOrig.smp].frames > 0 ? scache[aOrig.smp].frames : aOrig.srcOff + aOrig.len;
+        if (aMode == 1) {
+            double ns = floor((mtick - aGrab) / snap + 0.5) * snap;
+            if (ns < 0) ns = 0;
+            a->start = (int32_t)ns;
+            a->track = mtk;
+        } else if (aMode == 2) {
+            double ns = floor(mtick / snap + 0.5) * snap;
+            int d = (int)((ns - aOrig.start) * sp * rate);
+            int minLen = SR / 50;
+            if (d > aOrig.len - minLen) d = aOrig.len - minLen;
+            if (!aOrig.reverse) { if (aOrig.srcOff + d < 0) d = -aOrig.srcOff; a->srcOff = aOrig.srcOff + d; }
+            else { if (aOrig.srcOff + aOrig.len - d > N) d = aOrig.srcOff + aOrig.len - N; a->srcOff = aOrig.srcOff; }
+            a->len = aOrig.len - d;
+            a->start = aOrig.start + (int32_t)floor(d / sp / rate + 0.5);
+            if (a->start < 0) a->start = 0;
+        } else if (aMode == 3) {
+            double ne = floor(mtick / snap + 0.5) * snap;
+            int nl = (int)((ne - aOrig.start) * sp * rate);
+            if (nl < SR / 50) nl = SR / 50;
+            if (!aOrig.reverse) { if (aOrig.srcOff + nl > N) nl = N - aOrig.srcOff; a->len = nl; }
+            else {
+                int top = aOrig.srcOff + aOrig.len;
+                if (nl > top) nl = top;
+                a->srcOff = top - nl; a->len = nl;
+            }
+        }
+    }
     if (active == 70 && in.l && plClip >= 0 && plClip < P.nclips) {
         int nb = (int)floor(mb - plGrab + 0.5);
         if (nb < 0) nb = 0;
@@ -1844,6 +2554,45 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
         P.clips[plClip].track = mtk;
     }
     if (active == 70 && !in.l) plClip = -1;
+
+    if (aSel >= 0 && aSel < P.naclips) {
+        AudioClip *a = &P.aclips[aSel];
+        int by = Y + Hd - propH - 2, bx = px + 8;
+        rrect(bx, by, pw - 16, propH - 4, 10, C_PANEL2, RGB(94, 234, 212));
+        text(bx + 12, by + 8, "TRACK CLIP", C_DIM, fSmall);
+        textl(bx + 12, by + 24, 170, 20, P.smp[a->smp].name, C_TEXT, fBold);
+        char inf[64]; snprintf(inf, sizeof(inf), "%.2fs   bar %.2f", a->len / pow(2.0, a->pitch / 12.0) / SR, a->start / (double)TPB + 1);
+        text(bx + 12, by + 46, inf, C_DIM, fSmall);
+        int kx = bx + 220, ky = by + 28;
+        knob(3500, kx, ky, 15, &a->gain, 0, 2, 1, "Gain", "Clip gain");
+        knob(3501, kx + 60, ky, 15, &a->fadeIn, 0, 4, 0, "Fade In", "Fade in (seconds)");
+        knob(3502, kx + 120, ky, 15, &a->fadeOut, 0, 4, 0, "Fade Out", "Fade out (seconds)");
+        float pv = a->pitch;
+        knob(3503, kx + 180, ky, 15, &a->pitch, -24, 24, 0, "Pitch", "Pitch / speed (semitones)");
+        if (a->pitch != pv) a->pitch = roundf(a->pitch);
+        int x = kx + 220;
+        if (button(x, by + 14, 74, 26, "Reverse", a->reverse)) { begin_edit(); a->reverse = !a->reverse; }
+        x += 80;
+        if (button(x, by + 14, 120, 26, "Split at playhead", 0)) {
+            begin_edit();
+            double T = uiTick;
+            if (T > a->start && T < a->start + aclip_ticks(&P, a)) aclip_split(aSel, T);
+            else setToast("Move the playhead over this clip first (click the timeline)");
+        }
+        x += 126;
+        if (button(x, by + 14, 96, 26, "Make Sound", 0)) { begin_edit(); aclip_to_sound(aSel); }
+        hint(x, by + 14, 96, 26, "Turn this slice into a playable sampler sound in the Channel Rack");
+        x += 102;
+        if (button(x, by + 14, 84, 26, "Duplicate", 0) && P.naclips < MAXACLIPS) {
+            begin_edit();
+            AudioClip b = *a;
+            b.start = a->start + (int32_t)ceil(aclip_ticks(&P, a));
+            P.aclips[P.naclips] = b; aSel = P.naclips++;
+        }
+        x += 90;
+        if (button(x, by + 14, 64, 26, "Delete", 0)) { begin_edit(); P.aclips[aSel] = P.aclips[--P.naclips]; aSel = -1; }
+        textl(kx + 220, by + 44, pw - 16 - (kx + 220 - bx) - 10, 22, "Alt+click a clip to cut it   Drag edges to trim   Shift while dragging = fine", C_DIM, fSmall);
+    }
 }
 
 // mixer
@@ -1918,11 +2667,12 @@ static void header(void) {
     line(0, 34, W, 34, C_LINE);
     text(14, 4, "PULSE", C_ACC, fLogo);
     int x = 100;
-    struct { const char *n; int id; } fb[] = {{"New", 1}, {"Open", 2}, {"Save", 3}, {"Save As", 4}, {"Export WAV", 5}, {"Undo", 6}, {"Redo", 7}};
-    for (int i = 0; i < 7; i++) {
+    struct { const char *n; int id; } fb[] = {{"New", 1}, {"Open", 2}, {"Save", 3}, {"Save As", 4}, {"Export WAV", 5}, {"Import Audio", 8}, {"Library", 9}, {"Undo", 6}, {"Redo", 7}};
+    for (int i = 0; i < 9; i++) {
         int w = textw(fb[i].n, fNorm) + 20;
-        if (i == 5) x += 14;
-        if (button(x, 5, w, 24, fb[i].n, 0)) {
+        if (fb[i].id == 8) hint(x, 5, w, 24, "Import a WAV / MP3 as a sound or a track (or drag a file onto the window)");
+        if (i == 7) x += 14;
+        if (button(x, 5, w, 24, fb[i].n, fb[i].id == 9 && view == 5)) {
             switch (fb[i].id) {
             case 1: new_project(); break;
             case 2: do_open(); break;
@@ -1931,6 +2681,8 @@ static void header(void) {
             case 5: do_export(); break;
             case 6: do_undo(); break;
             case 7: do_redo(); break;
+            case 8: do_import(); break;
+            case 9: view = 5; break;
             }
         }
         x += w + 6;
@@ -2044,6 +2796,7 @@ static void header(void) {
 }
 
 static void handle_keys(void) {
+    if (impOpen) { if (in.kp[VK_ESCAPE]) { impOpen = 0; free(impData); impData = NULL; } return; }
     if (editBuf) {
         for (int i = 0; i < in.ntyped; i++) {
             char ch = in.typed[i];
@@ -2062,6 +2815,7 @@ static void handle_keys(void) {
     if (in.kp[VK_F7]) view = 1;
     if (in.kp[VK_F9]) view = 3;
     if (in.kp[VK_F8]) view = 4;
+    if (in.kp[VK_F4]) view = 5;
     if (ctrl()) {
         if (in.kp['Z']) { if (shift()) do_redo(); else do_undo(); }
         if (in.kp['Y']) do_redo();
@@ -2074,6 +2828,7 @@ static void handle_keys(void) {
             if (in.kp['X']) sel_copy(1);
             if (in.kp['V']) sel_paste();
             if (in.kp['A']) { begin_edit(); gestureUndo = 0; sel_all(); }
+            if (in.kp['L']) lib_save_notes();
         }
         return;
     }
@@ -2104,8 +2859,12 @@ static void frame(void) {
     if (selch >= P.nch) selch = P.nch - 1;
     if (selch < 0) selch = 0;
 
+    if (dropPending) { dropPending = 0; import_file(dropPath); }
+    sync_samples();
     handle_keys();
     goBack = 0;
+    int svLp = in.lp, svRp = in.rp, svMp = in.mp; float svW = in.wheel;
+    if (impOpen) { in.lp = in.rp = in.mp = 0; in.wheel = 0; }
 
     fill(0, 0, W, H, C_BG);
     int top = 92, bottom = H - 26;
@@ -2116,8 +2875,10 @@ static void frame(void) {
     case 2: view_playlist(X, top, Wd, Hd); break;
     case 3: view_mixer(X, top, Wd, Hd); break;
     case 4: view_pixie(X, top, Wd, Hd); break;
+    case 5: view_library(X, top, Wd, Hd); break;
     }
     header();
+    if (impOpen) { in.lp = svLp; in.rp = svRp; in.mp = svMp; in.wheel = svW; consumed = 0; import_overlay(); }
 
     fill(0, H - 24, W, 24, C_PANEL);
     line(0, H - 24, W, H - 24, C_LINE);
@@ -2183,6 +2944,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MBUTTONUP: ReleaseCapture(); in.m = 0; return 0;
     case WM_RBUTTONDOWN: SetCapture(h); in.r = 1; in.rp = 1; return 0;
     case WM_RBUTTONUP: ReleaseCapture(); in.r = 0; in.rr = 1; return 0;
+    case WM_DROPFILES: {
+        HDROP hd = (HDROP)wp;
+        if (DragQueryFileW(hd, 0, dropPath, MAX_PATH)) dropPending = 1;
+        DragFinish(hd);
+        SetForegroundWindow(h);
+        return 0;
+    }
     case WM_XBUTTONDOWN:
         if (GET_XBUTTON_WPARAM(wp) == XBUTTON1) goBack = 1;
         return TRUE;
@@ -2282,6 +3050,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, LPWSTR cmdline, int show) {
     hwnd = CreateWindowExW(0, L"PulseDAW", L"Pulse", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                            wr.right - wr.left, wr.bottom - wr.top, NULL, NULL, hi, NULL);
     make_backbuffer();
+    DragAcceptFiles(hwnd, TRUE);
     ShowWindow(hwnd, (show == SW_SHOWMINIMIZED || show == SW_MINIMIZE || show == SW_SHOWMINNOACTIVE) ? show : SW_SHOWMAXIMIZED);
 
     audioThread = CreateThread(NULL, 0, audio_thread, NULL, 0, NULL);

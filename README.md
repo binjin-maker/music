@@ -30,6 +30,22 @@ After that it keeps itself updated (see below).
 
 Pattern length: pick 1/2/4/8 bars or type any length up to 9999 bars into the box next to them. Up to 32,768 notes per project. The playlist also pans with the middle mouse button.
 
+## Audio (WAV / MP3)
+
+Click **Import Audio** or drag a file onto the window. It handles WAV, MP3, M4A/AAC, FLAC and WMA (anything Windows can decode). Then choose how to use it:
+
+- **As Sound**: a sampler instrument in the Channel Rack. Place it with steps, the Piano Roll or Pixie, and the pitch follows the keys. It has a Pitch knob and **One-shot** (always plays the whole sample) or **Hold** (stops when the note ends).
+- **As Track**: the whole audio file as a waveform clip in the Playlist, playing with the rest of your song (SONG mode). Track clips can be edited:
+  - **Alt+click** a clip to cut it at that spot. Drag either edge to trim. Drag the body to move it (snaps to steps; hold Shift for fine).
+  - Click a clip to open its controls: **Gain, Fade In, Fade Out, Pitch** (±24 semitones, changes speed), **Reverse**, **Split at playhead**, **Duplicate**, **Delete**.
+  - **Make Sound** turns any slice into a sampler instrument, so you can play chops with notes.
+
+Saved `.pulse` files include their audio, so projects are self-contained.
+
+## Library (F4)
+
+Everything you import is saved to the **Library** automatically and stays there across all projects. You can also save note clips: select notes in the Piano Roll or Pixie and press **Ctrl+L** (or the "Save sel" button). From the Library you can drop any audio back in as a Sound or a Track, or paste a note clip into the current pattern. Click a name to rename it. Everything lives in `%APPDATA%\Pulse`.
+
 ## Instruments
 
 Drums: Kick, Snare, Clap, Hat, Open Hat (choked by Hat), Tom, 808.
