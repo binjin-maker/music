@@ -844,7 +844,7 @@ static int aSel = -1;
 
 static void import_file(const wchar_t *path) {
     const wchar_t *ext = wcsrchr(path, L'.');
-    if (ext && (!_wcsicmp(ext, L".mid") || !_wcsicmp(ext, L".midi"))) { import_midi(path); return; }
+    if (ext && (!_wcsicmp(ext, L".mid") || !_wcsicmp(ext, L".midi") || !_wcsicmp(ext, L".musicxml") || !_wcsicmp(ext, L".xml") || !_wcsicmp(ext, L".mxl"))) { import_midi(path); return; }
     SetCursor(LoadCursor(NULL, IDC_WAIT));
     int fr = 0;
     short *d = decode_audio(path, &fr);
@@ -860,7 +860,7 @@ static void import_file(const wchar_t *path) {
 }
 static void do_import(void) {
     wchar_t path[MAX_PATH] = L"";
-    if (!file_dialog(0, path, L"Audio or MIDI (*.wav;*.mp3;*.m4a;*.aac;*.flac;*.wma;*.mid;*.midi)\0*.wav;*.mp3;*.m4a;*.aac;*.flac;*.wma;*.mid;*.midi\0All Files\0*.*\0", NULL)) return;
+    if (!file_dialog(0, path, L"Audio, MIDI or sheet music\0*.wav;*.mp3;*.m4a;*.aac;*.flac;*.wma;*.mid;*.midi;*.mxl;*.musicxml;*.xml\0All Files\0*.*\0", NULL)) return;
     import_file(path);
 }
 static int add_sampler(int slot, const char *name) {
@@ -2781,17 +2781,21 @@ static int drum_preset(int key) {
     }
 }
 static void import_midi(const wchar_t *path) {
+    const wchar_t *ext = wcsrchr(path, L'.');
+    int isXml = ext && (!_wcsicmp(ext, L".musicxml") || !_wcsicmp(ext, L".xml") || !_wcsicmp(ext, L".mxl"));
+    const char *what = isXml ? "Sheet music" : "MIDI";
     FILE *f = _wfopen(path, L"rb");
-    if (!f) { setToast("Couldn't open that MIDI file"); return; }
+    if (!f) { setToast("Couldn't open that file"); return; }
     fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
-    if (len <= 14 || len > 64L * 1024 * 1024) { fclose(f); setToast("That MIDI file looks broken"); return; }
+    if (len <= 14 || len > 64L * 1024 * 1024) { fclose(f); setToast("That file looks broken"); return; }
     unsigned char *b = malloc(len);
     size_t got = fread(b, 1, len, f);
     fclose(f);
     MidiResult r;
-    int ok = got == (size_t)len && midi_parse(b, len, &r);
+    SetCursor(LoadCursor(NULL, IDC_WAIT));
+    int ok = got == (size_t)len && (isXml ? musicxml_parse(b, len, &r) : midi_parse(b, len, &r));
     free(b);
-    if (!ok) { midi_free(&r); setToast("No notes found in that MIDI file"); return; }
+    if (!ok) { midi_free(&r); setToast(isXml ? "No notes found - is it an uncorrupted MusicXML file?" : "No notes found in that MIDI file"); return; }
     push_undo();
     int k = pattern_new(&P);
     if (k < 0) { midi_free(&r); setToast("Pattern limit reached"); return; }
@@ -2855,8 +2859,8 @@ static void import_midi(const wchar_t *path) {
     }
     songmode = 0; cmdSeek = 0; cmdPlay = 3; view = 4;
     char msg[160];
-    if (chSkip || noteSkip) snprintf(msg, sizeof(msg), "MIDI loaded: %d sounds, %d bars at %.0f BPM (%d sounds / %d notes didn't fit)", made, bars, P.bpm, chSkip, noteSkip);
-    else snprintf(msg, sizeof(msg), "MIDI loaded: %d sounds, %d bars at %.0f BPM - shown in Pixie", made, bars, P.bpm);
+    if (chSkip || noteSkip) snprintf(msg, sizeof(msg), "%s loaded: %d sounds, %d bars at %.0f BPM (%d sounds / %d notes didn't fit)", what, made, bars, P.bpm, chSkip, noteSkip);
+    else snprintf(msg, sizeof(msg), "%s loaded: %d sounds, %d bars at %.0f BPM - shown in Pixie", what, made, bars, P.bpm);
     setToast(msg);
 }
 
@@ -3230,7 +3234,7 @@ static void header(void) {
     struct { const char *n; int id; } fb[] = {{"New", 1}, {"Open", 2}, {"Save", 3}, {"Save As", 4}, {"Export WAV", 5}, {"Import Audio", 8}, {"Library", 9}, {"Note Editor", 10}, {"Undo", 6}, {"Redo", 7}};
     for (int i = 0; i < 10; i++) {
         int w = textw(fb[i].n, fNorm) + 20;
-        if (fb[i].id == 8) hint(x, 5, w, 24, "Import a WAV / MP3 (sound or track) or a MIDI file (notes) - or drag a file onto the window");
+        if (fb[i].id == 8) hint(x, 5, w, 24, "Import a WAV / MP3 (sound or track), MIDI or MusicXML sheet music (notes) - or drag a file onto the window");
         if (i == 8) x += 14;
         if (button(x, 5, w, 24, fb[i].n, (fb[i].id == 9 && view == 5) || (fb[i].id == 10 && view == 6))) {
             switch (fb[i].id) {

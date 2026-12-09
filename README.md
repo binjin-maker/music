@@ -53,6 +53,12 @@ Click **Import Audio** or drag a `.mid` file onto the window, and every note com
 - The tempo is copied over, the pattern is sized to fit the whole song, and it's placed in the Playlist.
 - It opens in **Pixie** with every part in its own lane, with key ranges fitted automatically.
 
+## Sheet music (MusicXML)
+
+Drag a `.mxl`, `.musicxml` or `.xml` file onto the window, or use **Import Audio**. It loads the same way MIDI does: a new pattern with a sound per part, and piano parts split into upper and lower staff. Chords, rests, ties, tempo and grace notes (skipped) are handled. Repeat signs aren't expanded, so copy/paste the repeated sections yourself.
+
+**From a photo or PDF of sheet music:** scan it with **Audiveris** (free, github.com/Audiveris/audiveris/releases), fix any mistakes it shows, export MusicXML, and drag the `.mxl` into Pulse.
+
 ## Note Editor (F3)
 
 A waveform editor for any imported sound or track. Open it from the **Note Editor** button, a sampler's **Edit** button, or a track clip's **Edit** button (which preselects that clip's region).

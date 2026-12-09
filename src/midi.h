@@ -19,3 +19,4 @@ typedef struct {
 
 int midi_parse(const unsigned char *b, size_t len, MidiResult *r);
 void midi_free(MidiResult *r);
+int musicxml_parse(const unsigned char *b, size_t len, MidiResult *r);
