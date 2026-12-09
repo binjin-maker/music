@@ -24,6 +24,7 @@
 #include "engine.h"
 #include "build.h"
 #include "midi.h"
+static void act_log(const char *fmt, ...);
 
 #define REPO "binjin-maker/music"
 #define BRANCH "main"
@@ -142,6 +143,7 @@ static void do_undo(void) {
     uTop = (uTop - 1 + NUNDO) % NUNDO; uCount--;
     memcpy(&P, ustack[uTop], sizeof(Project));
     dirty = 1; autosaveDirty = 1;
+    act_log("undo -> %d notes", P.npool);
     setToast("Undo");
 }
 static void do_redo(void) {
@@ -1199,6 +1201,19 @@ static void upd_log(const char *fmt, ...) {
     fclose(f);
 }
 static volatile int readyBuild = 0;
+static void act_log(const char *fmt, ...) {
+    wchar_t p[MAX_PATH];
+    swprintf(p, MAX_PATH, L"%ls\\activity.log", dataDir);
+    FILE *f = _wfopen(p, L"ab");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    if (ftell(f) > 2 * 1024 * 1024) { fclose(f); f = _wfopen(p, L"wb"); if (!f) return; }
+    SYSTEMTIME t; GetLocalTime(&t);
+    fprintf(f, "%02d:%02d:%02d.%03d [b%d] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, BUILD_ID);
+    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
 
 static DWORD WINAPI upd_thread(LPVOID arg) {
     (void)arg;
@@ -2038,8 +2053,10 @@ static void view_library(int X, int Y, int Wd, int Hd) {
         if (col == 0 && button(x + cw - 130, Y + 5, 118, 24, "Import Audio...", 0)) do_import();
         if (col == 1) {
             if (button(x + cw - 150, Y + 5, 138, 24, "Restore backup...", 0)) { bk_list(); bkScroll = 0; restoreOpen = 1; }
+            if (button(x + cw - 254, Y + 5, 98, 24, "Open logs", 0)) ShellExecuteW(NULL, L"open", dataDir, NULL, NULL, SW_SHOWNORMAL);
+            hint(x + cw - 254, Y + 5, 98, 24, "Opens the Pulse folder - send activity.log if notes go missing");
             hint(x + cw - 150, Y + 5, 138, 24, "Go back to an automatic backup from the last 30 minutes");
-            textl(x + 220, Y + 4, cw - 380, 24, "Ctrl+L saves notes, Rack > Save saves a pattern", C_DIM, fSmall);
+            textl(x + 220, Y + 4, cw - 484, 24, "Ctrl+L saves notes, Rack > Save saves a pattern", C_DIM, fSmall);
         }
         int ly = Y + 38, lh = Hd - 44;
         if (hit(x, ly, cw, lh) && in.wheel) libScroll[col] -= (int)(in.wheel * 40);
@@ -3474,6 +3491,7 @@ static void go_back(void) {
     keepSel = 0;
     if (!nhist) { setToast("Nothing to go back to"); return; }
     Loc l = hist[--nhist];
+    act_log("go_back to view %d pat %d ch %d", l.view, l.pat, l.ch);
     view = l.view; curpat = l.pat; selch = l.ch;
     if (curpat >= P.npat) curpat = P.npat - 1;
     if (selch >= P.nch) selch = P.nch - 1;
@@ -3644,7 +3662,7 @@ static void handle_keys(void) {
         return;
     }
     if (in.kp[VK_SPACE]) cmdPlay = playing ? 3 : 1;
-    if (in.kp[VK_BACK] && (view == 1 || view == 4) && sel_count()) sel_delete();
+    if (in.kp[VK_BACK] && (view == 1 || view == 4)) { if (sel_count()) sel_delete(); else setToast("Select notes first (Shift+drag) - Backspace deletes the selection"); }
     else if (in.kp[VK_BACK] || goBack) go_back();
     if (in.kp[VK_F5]) view = 2;
     if (in.kp[VK_F6]) view = 0;
@@ -3761,6 +3779,24 @@ static void frame(void) {
     if (!in.l && !in.r && !in.m) { gestureUndo = 0; if (active != 60) active = 0; }
     if (active == 60 && !in.l) active = 0;
 
+    {
+        static int lastTotal = -1, lastPat = -1, lastCh = -1, lastView = -1, lastNpat = -1, lastNch = -1;
+        static const char *VN[] = {"Rack", "PianoRoll", "Playlist", "Mixer", "Pixie", "Library", "NoteEditor"};
+        char ctx[200];
+        snprintf(ctx, sizeof(ctx), "view=%s pat=%d(%s) ch=%d(%s) active=%d lp=%d rp=%d dbl=%d keys[del=%d bksp=%d ctrl=%d shift=%d] mouse=%d,%d",
+                 VN[view % 7], curpat, P.pat[curpat].name, selch, P.nch ? P.ch[selch].name : "-", active, in.lp, in.rp, in.dbl,
+                 in.kp[VK_DELETE], in.kp[VK_BACK], ctrl(), shift(), in.mx, in.my);
+        if (lastTotal >= 0 && P.npool < lastTotal) act_log("NOTES %d -> %d (lost %d)  %s", lastTotal, P.npool, lastTotal - P.npool, ctx);
+        if (lastNpat >= 0 && P.npat != lastNpat) act_log("PATTERNS %d -> %d  %s", lastNpat, P.npat, ctx);
+        if (lastNch >= 0 && P.nch != lastNch) act_log("SOUNDS %d -> %d  %s", lastNch, P.nch, ctx);
+        if (lastPat >= 0 && curpat != lastPat) {
+            act_log("switched pattern %d -> %d  %s", lastPat, curpat, ctx);
+            if (view == 1 || view == 4) { char b[80]; snprintf(b, sizeof(b), "Now on pattern: %s", P.pat[curpat].name); setToast(b); }
+        }
+        if (lastCh >= 0 && selch != lastCh && view == 1) { char b[80]; snprintf(b, sizeof(b), "Piano Roll now showing: %s", P.nch ? P.ch[selch].name : "-"); setToast(b); }
+        if (lastView >= 0 && view != lastView) act_log("view %s -> %s  %s", VN[lastView % 7], VN[view % 7], ctx);
+        lastTotal = P.npool; lastPat = curpat; lastCh = selch; lastView = view; lastNpat = P.npat; lastNch = P.nch;
+    }
     track_history();
 
     // sync with engine
@@ -3905,8 +3941,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, LPWSTR cmdline, int show) {
     InitializeCriticalSection(&cs);
     wchar_t bakPath[MAX_PATH];
     swprintf(bakPath, MAX_PATH, L"%ls.bak", sessionPath);
-    if (!load_from(sessionPath, &P) && !load_from(bakPath, &P)) project_default(&P);
-    else {
+    if (load_from(sessionPath, &P)) act_log("START loaded session: %d notes, %d patterns", P.npool, P.npat);
+    else if (load_from(bakPath, &P)) act_log("START session unreadable, loaded BACKUP: %d notes", P.npool);
+    else { project_default(&P); act_log("START no session - demo project"); }
+    {
         FILE *f = _wfopen(sessionPathTxt, L"rb");
         if (f) { size_t n = fread(curFile, sizeof(wchar_t), MAX_PATH - 1, f); curFile[n] = 0; fclose(f); }
     }
