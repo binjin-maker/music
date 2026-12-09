@@ -758,14 +758,49 @@ typedef struct {
     int trackmute[PLTRACKS];
 } ProjectV1;
 
+typedef struct {
+    uint32_t magic, version;
+    float bpm, swing, revsize, spare0;
+    int nch, npat, nclips, metronome;
+    Channel ch[MAXCH];
+    Pattern pat[MAXPAT];
+    int ncount[MAXPAT][MAXCH];
+    int noff[MAXPAT][MAXCH];
+    int npool;
+    Note pool[MAXPOOL_V3];
+    Clip clips[MAXCLIPS];
+    Insert mix[NMIX];
+    char trackname[PLTRACKS][16];
+    int trackmute[PLTRACKS];
+    SampleSlot smp[MAXSMP];
+    int naclips;
+    AudioClip aclips[MAXACLIPS];
+} ProjectV3;
+#define PROJ_V2_SIZE offsetof(ProjectV3, smp)
+
+static void from_v3(Project *out, const ProjectV3 *o) {
+    memset(out, 0, sizeof(Project));
+    memcpy(out, o, offsetof(ProjectV3, pool));
+    memcpy(out->pool, o->pool, sizeof(o->pool));
+    memcpy(out->clips, o->clips, sizeof(o->clips));
+    memcpy(out->mix, o->mix, sizeof(o->mix));
+    memcpy(out->trackname, o->trackname, sizeof(o->trackname));
+    memcpy(out->trackmute, o->trackmute, sizeof(o->trackmute));
+    memcpy(out->smp, o->smp, sizeof(o->smp));
+    out->naclips = o->naclips;
+    memcpy(out->aclips, o->aclips, sizeof(o->aclips));
+    out->version = PROJ_VERSION;
+}
+
 int project_load_blob(Project *out, const void *data, size_t len) {
     if (len < 8) return 0;
     const uint32_t *hd = data;
     if (hd[0] != PROJ_MAGIC) return 0;
-    if (hd[1] == 2 && len == PROJ_V2_SIZE) {
-        memset(out, 0, sizeof(Project));
-        memcpy(out, data, PROJ_V2_SIZE);
-        out->version = PROJ_VERSION;
+    if ((hd[1] == 2 && len == PROJ_V2_SIZE) || (hd[1] == 3 && len >= sizeof(ProjectV3))) {
+        ProjectV3 *o = calloc(1, sizeof(ProjectV3));
+        memcpy(o, data, hd[1] == 2 ? PROJ_V2_SIZE : sizeof(ProjectV3));
+        from_v3(out, o);
+        free(o);
         project_sanitize(out);
         return 1;
     }

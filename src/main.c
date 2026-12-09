@@ -120,7 +120,7 @@ static int shift(void) { return GetKeyState(VK_SHIFT) < 0; }
 static void setToast(const char *s) { snprintf(toast, sizeof(toast), "%s", s); toastTime = GetTickCount(); }
 
 // ---------- undo ----------
-#define NUNDO 40
+#define NUNDO 30
 static Project *ustack[NUNDO], *rstack[NUNDO];
 static int uTop = 0, uCount = 0, rCount = 0;
 
@@ -357,7 +357,7 @@ static void hscroll(int id, int x, int y, int w, int h, int *scroll, int total) 
 
 static int note_add(int k, int c, int start, int len, int key, int vel) {
     int i = note_insert(&P, k, c, start, len, key, vel);
-    if (i < 0) setToast("Note limit reached (32768 notes)");
+    if (i < 0) setToast("Note limit reached (131072 notes in this project)");
     return i;
 }
 static int step_cover(int k, int c, int s) {
@@ -412,8 +412,15 @@ static void draw_mini(int k, int ch, int x, int y, int w, int h, COLORREF col) {
 }
 
 static char barsBuf[12];
+static void bars_hidden_warn(int k) {
+    uint32_t plen = P.pat[k].bars * TPB;
+    int hidden = 0;
+    for (int c = 0; c < P.nch; c++) for (int i = 0; i < PC(k, c); i++) if (PN(k, c)[i].start >= plen) hidden++;
+    if (hidden) { char b[96]; snprintf(b, sizeof(b), "%d notes are past the new end - still saved, make it longer to get them back", hidden); setToast(b); }
+}
 static void bars_picker(int x, int y, int k) {
     Pattern *pt = &P.pat[k];
+    int before = pt->bars;
     text(x, y + 4, "Bars", C_DIM, fNorm);
     static const int opt[] = {1, 2, 4, 8};
     for (int i = 0; i < 4; i++) {
@@ -427,6 +434,7 @@ static void bars_picker(int x, int y, int k) {
     } else snprintf(barsBuf, sizeof(barsBuf), "%d", pt->bars);
     int custom = pt->bars != 1 && pt->bars != 2 && pt->bars != 4 && pt->bars != 8;
     textfield(900, x + 160, y, 60, 24, barsBuf, 5, fBold, custom ? C_ACC : C_TEXT);
+    if (pt->bars < before && editBuf != barsBuf) bars_hidden_warn(k);
     hint(x + 160, y, 60, 24, "Custom length - click and type any number of bars (up to 9999), Enter to finish");
 }
 
@@ -503,7 +511,13 @@ static int load_from(const wchar_t *path, Project *p) {
     return ok;
 }
 static void autosave(void) {
-    save_to(sessionPath, &P, 0);
+    wchar_t tmp[MAX_PATH], bak[MAX_PATH];
+    swprintf(tmp, MAX_PATH, L"%ls.tmp", sessionPath);
+    swprintf(bak, MAX_PATH, L"%ls.bak", sessionPath);
+    if (save_to(tmp, &P, 0)) {
+        CopyFileW(sessionPath, bak, FALSE);
+        MoveFileExW(tmp, sessionPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    }
     FILE *f = _wfopen(sessionPathTxt, L"wb");
     if (f) { fwrite(curFile, sizeof(wchar_t), wcslen(curFile), f); fclose(f); }
     autosaveDirty = 0;
@@ -3509,8 +3523,10 @@ static void handle_keys(void) {
         }
         setToast(did ? "Cut at the playhead" : "Put the playhead over a track clip first");
     }
-    if (in.kp[VK_UP]) curpat = (curpat + P.npat - 1) % P.npat;
-    if (in.kp[VK_DOWN]) curpat = (curpat + 1) % P.npat;
+    if ((view == 0 || view == 2) && (in.kp[VK_UP] || in.kp[VK_DOWN])) {
+        curpat = in.kp[VK_UP] ? (curpat + P.npat - 1) % P.npat : (curpat + 1) % P.npat;
+        char b[64]; snprintf(b, sizeof(b), "Pattern: %s", P.pat[curpat].name); setToast(b);
+    }
     if (in.kp[VK_OEM_4] && kbOct > -3) kbOct--;
     if (in.kp[VK_OEM_6] && kbOct < 3) kbOct++;
     if (P.nch > 0) {
@@ -3718,7 +3734,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, LPWSTR cmdline, int show) {
     swprintf(sessionPathTxt, MAX_PATH, L"%ls\\session.path", dataDir);
 
     InitializeCriticalSection(&cs);
-    if (!load_from(sessionPath, &P)) project_default(&P);
+    wchar_t bakPath[MAX_PATH];
+    swprintf(bakPath, MAX_PATH, L"%ls.bak", sessionPath);
+    if (!load_from(sessionPath, &P) && !load_from(bakPath, &P)) project_default(&P);
     else {
         FILE *f = _wfopen(sessionPathTxt, L"rb");
         if (f) { size_t n = fread(curFile, sizeof(wchar_t), MAX_PATH - 1, f); curFile[n] = 0; fclose(f); }

@@ -5,7 +5,8 @@
 #define SR 44100
 #define MAXCH 24
 #define MAXPAT 32
-#define MAXPOOL 32768
+#define MAXPOOL 131072
+#define MAXPOOL_V3 32768
 #define MAXBARS 9999
 #define NMIX 9
 #define PLTRACKS 16
@@ -14,7 +15,7 @@
 #define TPB 64
 #define MAXVOICES 64
 #define PROJ_MAGIC 0x504C5345u
-#define PROJ_VERSION 3
+#define PROJ_VERSION 4
 #define MAXSMP 64
 #define MAXACLIPS 256
 
@@ -85,7 +86,6 @@ typedef struct {
     AudioClip aclips[MAXACLIPS];
 } Project;
 
-#define PROJ_V2_SIZE offsetof(Project, smp)
 
 typedef struct {
     int active, ch, key, released;

@@ -30,7 +30,7 @@ After that it keeps itself updated (see below).
 
 **PAT** loops the current pattern and **SONG** plays the playlist.
 
-Pattern length: pick 1/2/4/8 bars or type any length up to 9999 bars into the box next to them. Up to 32,768 notes per project. The playlist also pans with the middle mouse button.
+Pattern length: pick 1/2/4/8 bars or type any length up to 9999 bars into the box next to them. Up to 131,072 notes per project. The playlist also pans with the middle mouse button.
 
 ## Audio (WAV / MP3)
 
@@ -93,7 +93,7 @@ Synths: Bass, Lead, Pad, Pluck, Keys, Supersaw, Sub, Goat Pluck (bouncy square p
 - Click or drag any ruler (Piano Roll, Pixie, Playlist) to move the playhead
 - **K** (Playlist): cut track clips at the playhead (just the selected clip if one is selected)
 - **Z-M / Q-P**: play the selected instrument like a piano. **[ ]** changes octave.
-- **Up/Down**: change pattern
+- **Up/Down** (Rack / Playlist): change pattern
 - **Backspace / mouse back button / Back button**: return to the last view, pattern and channel you were on
 - **Ctrl+Z / Ctrl+Y**: undo/redo
 - **Ctrl+S**: save (Ctrl+Shift+S: save as)
