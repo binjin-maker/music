@@ -134,6 +134,7 @@ void project_empty(Project *p);
 void project_sanitize(Project *p);
 void chan_preset(Channel *c, int preset);
 int pattern_new(Project *p);
+void pattern_delete(Project *p, int k);
 int channel_add(Project *p, int preset);
 void channel_delete(Project *p, int idx);
 int song_len_ticks(const Project *p);

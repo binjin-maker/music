@@ -141,6 +141,24 @@ int pattern_new(Project *p) {
     return i;
 }
 
+void pattern_delete(Project *p, int k) {
+    if (k < 0 || k >= p->npat) return;
+    for (int c = 0; c < MAXCH; c++) notes_clear(p, k, c);
+    for (int i = k; i < MAXPAT - 1; i++) {
+        p->pat[i] = p->pat[i + 1];
+        memcpy(p->ncount[i], p->ncount[i + 1], sizeof(p->ncount[i]));
+    }
+    memset(&p->pat[MAXPAT - 1], 0, sizeof(Pattern));
+    memset(p->ncount[MAXPAT - 1], 0, sizeof(p->ncount[0]));
+    p->npat--;
+    for (int i = 0; i < p->nclips; i++) {
+        if (p->clips[i].pat == k) { p->clips[i--] = p->clips[--p->nclips]; continue; }
+        if (p->clips[i].pat > k) p->clips[i].pat--;
+    }
+    notes_reindex(p);
+    if (p->npat == 0) pattern_new(p);
+}
+
 void project_empty(Project *p) {
     memset(p, 0, sizeof(*p));
     p->magic = PROJ_MAGIC; p->version = PROJ_VERSION;

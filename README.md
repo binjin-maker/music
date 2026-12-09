@@ -28,6 +28,8 @@ After that it keeps itself updated (see below).
 
 **Moving patterns around:** in the Rack, **Copy pat** (Ctrl+C) copies the whole pattern, including its sounds' settings and samples. **Paste pat** (Ctrl+V) adds it as a new pattern, in this project or in any other project you open. Sounds with the same name get reused, and missing ones are recreated. **Paste here** replaces the current pattern. **Save** puts the pattern in the Library for later.
 
+**Deleting patterns:** hover a pattern in the Playlist's pattern list and click its **×**, or right-click it for **Delete**, **Duplicate**, **Delete all patterns not in the Playlist** and **Delete all empty patterns**. Ctrl+Z undoes any of them.
+
 **PAT** loops the current pattern and **SONG** plays the playlist.
 
 Pattern length: pick 1/2/4/8 bars or type any length up to 9999 bars into the box next to them. Up to 131,072 notes per project. The playlist also pans with the middle mouse button.

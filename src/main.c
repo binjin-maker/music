@@ -3235,6 +3235,50 @@ static void midi_overlay(void) {
     if (button(bx + bw - 80, by + 12, 64, 24, "Cancel", 0)) { midiOpen = 0; midi_free(&midiPend); memset(&midiPend, 0, sizeof(midiPend)); }
 }
 
+static void del_pattern(int k) {
+    pattern_delete(&P, k);
+    if (curpat > k) curpat--;
+    if (curpat >= P.npat) curpat = P.npat - 1;
+    if (pcPat == k) pcSet = 0; else if (pcPat > k) pcPat--;
+    if (cbPat == k) cbPat = -1; else if (cbPat > k) cbPat--;
+}
+static void pattern_menu(int k) {
+    HMENU mn = CreatePopupMenu();
+    char t[64]; snprintf(t, sizeof(t), "Pattern \"%s\"", P.pat[k].name);
+    AppendMenuA(mn, MF_STRING | MF_GRAYED, 0, t);
+    AppendMenuA(mn, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(mn, MF_STRING, 1, "Delete this pattern");
+    AppendMenuA(mn, MF_STRING, 2, "Duplicate");
+    AppendMenuA(mn, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(mn, MF_STRING, 3, "Delete all patterns not in the Playlist");
+    AppendMenuA(mn, MF_STRING, 4, "Delete all empty patterns");
+    POINT pt; GetCursorPos(&pt);
+    int cmd = TrackPopupMenu(mn, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+    DestroyMenu(mn);
+    memset(&in, 0, sizeof(in));
+    if (!cmd) return;
+    push_undo();
+    int removed = 0;
+    if (cmd == 1) { del_pattern(k); removed = 1; }
+    else if (cmd == 2) {
+        int n = pattern_new(&P);
+        if (n >= 0) {
+            P.pat[n] = P.pat[k];
+            snprintf(P.pat[n].name, 24, "%.18s copy", P.pat[k].name);
+            for (int c = 0; c < MAXCH; c++) notes_copy(&P, n, c, k, c);
+            curpat = n;
+        }
+    } else {
+        for (int i = P.npat - 1; i >= 0 && P.npat > 1; i--) {
+            int drop = 0;
+            if (cmd == 3) { drop = 1; for (int j = 0; j < P.nclips; j++) if (P.clips[j].pat == i) drop = 0; }
+            else { drop = 1; for (int c = 0; c < MAXCH; c++) if (PC(i, c)) drop = 0; }
+            if (drop) { del_pattern(i); removed++; }
+        }
+    }
+    if (cmd != 2) { char b[64]; snprintf(b, sizeof(b), "Deleted %d pattern%s (Ctrl+Z to undo)", removed, removed == 1 ? "" : "s"); setToast(b); }
+}
+
 // playlist
 static float plZoom = 70;
 static int plScrollX = 0, plScrollY = 0;
@@ -3263,9 +3307,17 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
         int sel = i == curpat;
         rrect(X + 8, y, listW - 16, 26, 8, sel ? mixc(patColor(i), C_BG, 0.55f) : (hv ? C_PANEL3 : C_PANEL2), sel ? patColor(i) : C_LINE);
         fill(X + 14, y + 7, 12, 12, patColor(i));
-        textl(X + 32, y, listW - 50, 26, P.pat[i].name, C_TEXT, fNorm);
+        textl(X + 32, y, listW - (hv ? 74 : 50), 26, P.pat[i].name, C_TEXT, fNorm);
+        if (hv) {
+            int xx = X + listW - 34, xh = hit(xx, y + 4, 20, 18);
+            rrect(xx, y + 4, 20, 18, 6, xh ? RGB(180, 50, 60) : C_PANEL3, xh ? C_HOT : C_LINE);
+            textc(xx, y + 4, 20, 18, "x", C_WHITE, fBold);
+            if (xh) snprintf(status, sizeof(status), "Delete this pattern (Ctrl+Z to undo)");
+            if (xh && in.lp && !consumed) { consumed = 1; push_undo(); del_pattern(i); setToast("Pattern deleted (Ctrl+Z to undo)"); break; }
+        }
+        if (hv && in.rp && !consumed) { consumed = 1; pattern_menu(i); break; }
         if (hv && in.lp && !consumed) { consumed = 1; curpat = i; if (in.dbl) view = 0; }
-        hint(X + 8, y, listW - 16, 26, "Click: choose pattern to paint   Double-click: edit in channel rack");
+        hint(X + 8, y, listW - 16, 26, "Click: choose pattern to paint   Double-click: edit in Rack   Right-click: delete / duplicate / clean up");
     }
     unclip();
 
