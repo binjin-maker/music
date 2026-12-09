@@ -98,7 +98,7 @@ static int noFinalSave = 0;
 // ---------- input ----------
 typedef struct {
     int mx, my, l, lp, lr, r, rp, rr, dbl, m, mp;
-    float wheel;
+    float wheel, hwheel;
     int key[256], kp[256];
     char typed[64];
     int ntyped;
@@ -315,6 +315,40 @@ static void playIcon(int x, int y, int w, int h, int isPlaying) {
     int cx = x + w / 2, cy = y + h / 2;
     if (isPlaying) { fill(cx - 7, cy - 7, 5, 14, C_OK); fill(cx + 2, cy - 7, 5, 14, C_OK); }
     else tri(cx - 6, cy - 8, cx - 6, cy + 8, cx + 8, cy, C_OK);
+}
+
+static double sbS0;
+static int sbX0;
+static void hscrollD(int id, int x, int y, int w, int h, double *scroll, double total, double visible) {
+    if (total <= visible + 0.5 || w < 40) return;
+    double maxS = total - visible;
+    int tw = (int)(w * visible / total); if (tw < 36) tw = 36;
+    if (*scroll < 0) *scroll = 0;
+    if (*scroll > maxS) *scroll = maxS;
+    int tx = x + (int)(*scroll / maxS * (w - tw));
+    int hv = hit(x, y - 3, w, h + 6);
+    if (hv && in.lp && !consumed) {
+        consumed = 1;
+        if (in.mx < tx) *scroll -= visible * 0.9;
+        else if (in.mx >= tx + tw) *scroll += visible * 0.9;
+        if (*scroll < 0) *scroll = 0;
+        if (*scroll > maxS) *scroll = maxS;
+        active = id; sbX0 = in.mx; sbS0 = *scroll;
+    }
+    if (active == id && in.l) {
+        *scroll = sbS0 + (in.mx - sbX0) * maxS / (double)(w - tw);
+        if (*scroll < 0) *scroll = 0;
+        if (*scroll > maxS) *scroll = maxS;
+    }
+    tx = x + (int)(*scroll / maxS * (w - tw));
+    rrect(x, y, w, h, h, RGB(12, 14, 18), C_LINE);
+    rrect(tx, y + 1, tw, h - 2, h, (hv || active == id) ? C_ACC : RGB(96, 106, 124), (hv || active == id) ? C_ACC : RGB(96, 106, 124));
+    if (hv || active == id) snprintf(status, sizeof(status), "Drag to scroll sideways - click either side to jump a page (also Shift+wheel / middle-drag)");
+}
+static void hscroll(int id, int x, int y, int w, int h, int *scroll, int total) {
+    double d = *scroll;
+    hscrollD(id, x, y, w, h, &d, total, w);
+    *scroll = (int)d;
 }
 
 // ---------- pattern helpers ----------
@@ -2105,7 +2139,7 @@ static void view_noteed(int X, int Y, int Wd, int Hd) {
                 if (neFpp > fit) neFpp = fit;
                 if (neFpp < 0.05) neFpp = 0.05;
                 neScroll = mf - (in.mx - gx) * neFpp;
-            } else neScroll -= in.wheel * 80 * neFpp;
+            } else neScroll -= in.wheel * gw / 5 * neFpp;
         }
         static int pmx;
         if (in.mp && !consumed) { consumed = 1; active = 92; pmx = in.mx; }
@@ -2142,6 +2176,12 @@ static void view_noteed(int X, int Y, int Wd, int Hd) {
         line(px, gy, px, gy + gh, C_OK);
     }
     unclip();
+    if (hit(gx, gy - rulerH, gw, gh + rulerH)) neScroll += in.hwheel * gw / 6 * neFpp;
+    if (eng->pvOn && eng->pvData == sc->data && active == 0) {
+        double px = (eng->pvPos - neScroll) / neFpp;
+        if (px > gw - 30 || px < 0) neScroll = eng->pvPos - 40 * neFpp;
+    }
+    hscrollD(101, gx + 4, gy + gh - 13, gw - 8, 10, &neScroll, N, gw * neFpp);
     int mf = (int)(neScroll + (in.mx - gx) * neFpp);
     if (mf < 0) mf = 0;
     if (mf > N) mf = N;
@@ -2210,7 +2250,7 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
             if (prZoom > 90) prZoom = 90;
             double t = (in.mx - gx + prScrollX) / (old / TPS);
             prScrollX = (int)(t * prZoom / TPS - (in.mx - gx));
-        } else if (shift()) prScrollX -= (int)(in.wheel * 60);
+        } else if (shift()) prScrollX -= (int)(in.wheel * gw / 5);
         else prTop += (int)(in.wheel * 3);
     }
     static int panX, panY, panAcc;
@@ -2226,6 +2266,11 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
         snprintf(status, sizeof(status), "Panning");
     }
     ppt = prZoom / TPS;
+    if (hit(X, gy - rulerH, Wd, gh + rulerH)) prScrollX += (int)(in.hwheel * gw / 6);
+    if (playing && !songmode && active == 0) {
+        int phx = (int)(uiTick * ppt) - prScrollX;
+        if (phx > gw - 30 || phx < 0) prScrollX = (int)(uiTick * ppt) - 40;
+    }
     int maxScroll = (int)(plen * ppt) - gw + 40; if (maxScroll < 0) maxScroll = 0;
     if (prScrollX > maxScroll) prScrollX = maxScroll;
     if (prScrollX < 0) prScrollX = 0;
@@ -2273,6 +2318,8 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
         line(px, gy, px, gy + gh, C_WARN);
     }
     unclip();
+
+    hscroll(98, gx + 4, gy + gh - 13, gw - 8, 10, &prScrollX, (int)(plen * ppt) + 40);
 
     // ruler
     fill(gx, gy - rulerH, gw, rulerH, C_PANEL2);
@@ -2526,7 +2573,7 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
             if (prZoom > 90) prZoom = 90;
             double t = (in.mx - gx + prScrollX) / (old / TPS);
             prScrollX = (int)(t * prZoom / TPS - (in.mx - gx));
-        } else if (shift()) prScrollX -= (int)(in.wheel * 60);
+        } else if (shift()) prScrollX -= (int)(in.wheel * gw / 5);
         else pxScrollY -= (int)(in.wheel * 50);
     }
     static int panX, panY;
@@ -2537,6 +2584,11 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
         SetCursor(LoadCursor(NULL, IDC_SIZEALL));
     }
     ppt = prZoom / TPS;
+    if (hit(X, gy - rulerH, Wd, gh + rulerH)) prScrollX += (int)(in.hwheel * gw / 6);
+    if (playing && !songmode && active == 0) {
+        int phx = (int)(uiTick * ppt) - prScrollX;
+        if (phx > gw - 30 || phx < 0) prScrollX = (int)(uiTick * ppt) - 40;
+    }
     int maxSX = (int)(plen * ppt) - gw + 40; if (maxSX < 0) maxSX = 0;
     if (prScrollX > maxSX) prScrollX = maxSX;
     if (prScrollX < 0) prScrollX = 0;
@@ -2655,6 +2707,7 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
         }
     }
     unclip();
+    hscroll(99, gx + 4, gy + gh - 13, gw - 8, 10, &prScrollX, (int)(plen * ppt) + 40);
 
     fill(gx, gy - rulerH, gw, rulerH, C_PANEL2);
     clip(gx, gy - rulerH, gw, rulerH);
@@ -2952,7 +3005,7 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
             if (plZoom > 400) plZoom = 400;
             double b = (in.mx - gx + plScrollX) / old;
             plScrollX = (int)(b * plZoom - (in.mx - gx));
-        } else if (shift()) plScrollX -= (int)(in.wheel * 80);
+        } else if (shift()) plScrollX -= (int)(in.wheel * gw / 5);
         else plScrollY -= (int)(in.wheel * 40);
     }
     static int ppx, ppy;
@@ -2961,6 +3014,11 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
         plScrollX -= in.mx - ppx; plScrollY -= in.my - ppy;
         ppx = in.mx; ppy = in.my;
         SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+    }
+    if (hit(px, gy - rulerH, pw, gh + rulerH)) plScrollX += (int)(in.hwheel * gw / 6);
+    if (playing && songmode && active == 0) {
+        int phx = (int)(uiTick / TPB * plZoom) - plScrollX;
+        if (phx > gw - 30 || phx < 0) plScrollX = (int)(uiTick / TPB * plZoom) - 40;
     }
     if (plScrollX < 0) plScrollX = 0;
     int maxY = PLTRACKS * rowH - gh; if (maxY < 0) maxY = 0;
@@ -3031,6 +3089,7 @@ static void view_playlist(int X, int Y, int Wd, int Hd) {
         line(phx, gy, phx, gy + gh, C_WARN);
     }
     unclip();
+    hscroll(100, gx + 4, gy + gh - 13, gw - 8, 10, &plScrollX, (int)((slen / (double)TPB + 32) * plZoom) > plScrollX + gw ? (int)((slen / (double)TPB + 32) * plZoom) : plScrollX + gw + 1);
     fill(gx, gy - rulerH, gw, rulerH, C_PANEL2);
     clip(gx, gy - rulerH, gw, rulerH);
     for (int b = vb0 > 0 ? vb0 - 1 : 0; b < vb1; b++) {
@@ -3594,6 +3653,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (GET_XBUTTON_WPARAM(wp) == XBUTTON1) goBack = 1;
         return TRUE;
     case WM_MOUSEWHEEL: in.wheel += GET_WHEEL_DELTA_WPARAM(wp) / 120.0f; return 0;
+    case WM_MOUSEHWHEEL: in.hwheel += GET_WHEEL_DELTA_WPARAM(wp) / 120.0f; return 0;
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
         if (wp < 256) { if (!(lp & (1 << 30))) in.kp[wp] = 1; in.key[wp] = 1; }
         if (wp == VK_F10 || wp == VK_MENU) return 0;
@@ -3711,7 +3771,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, LPWSTR cmdline, int show) {
         ReleaseDC(hwnd, wdc);
         update_title();
         in.lp = in.lr = in.rp = in.rr = in.dbl = in.mp = 0;
-        in.wheel = 0; in.ntyped = 0;
+        in.wheel = 0; in.hwheel = 0; in.ntyped = 0;
         memset(in.kp, 0, sizeof(in.kp));
 
         if (updState == 3 && !userEdited && GetTickCount() - startTime < 20000) apply_update_and_restart();
