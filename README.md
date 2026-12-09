@@ -46,7 +46,7 @@ Saved `.pulse` files include their audio, so projects are self-contained.
 
 ## MIDI import
 
-Click **Import Audio** or drag a `.mid` file onto the window, and every note comes in as a new pattern.
+Click **Import Audio** or drag a `.mid` file onto the window. Pulse asks whether to put the notes **into the pattern you're on**, next to your other sounds (starting at your paste spot if you've set one), or **as a new pattern**.
 
 - Each MIDI track or channel becomes its own sound. The General MIDI instrument picks the closest preset (piano → Keys, bass → Bass, strings → Pad, leads → Lead, and so on).
 - The drum channel splits into Kick, Snare, Clap, Hat, Open Hat and Tom.

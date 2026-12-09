@@ -3057,39 +3057,34 @@ static int drum_preset(int key) {
     default: return key >= 46 ? 4 : 3;
     }
 }
-static void import_midi(const wchar_t *path) {
-    const wchar_t *ext = wcsrchr(path, L'.');
-    int isXml = ext && (!_wcsicmp(ext, L".musicxml") || !_wcsicmp(ext, L".xml") || !_wcsicmp(ext, L".mxl"));
-    const char *what = isXml ? "Sheet music" : "MIDI";
-    FILE *f = _wfopen(path, L"rb");
-    if (!f) { setToast("Couldn't open that file"); return; }
-    fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
-    if (len <= 14 || len > 64L * 1024 * 1024) { fclose(f); setToast("That file looks broken"); return; }
-    unsigned char *b = malloc(len);
-    size_t got = fread(b, 1, len, f);
-    fclose(f);
-    MidiResult r;
-    SetCursor(LoadCursor(NULL, IDC_WAIT));
-    int ok = got == (size_t)len && (isXml ? musicxml_parse(b, len, &r) : midi_parse(b, len, &r));
-    free(b);
-    if (!ok) { midi_free(&r); setToast(isXml ? "No notes found - is it an uncorrupted MusicXML file?" : "No notes found in that MIDI file"); return; }
+static MidiResult midiPend;
+static int midiOpen = 0;
+static char midiName[24];
+static const char *midiWhat = "MIDI";
+
+static void midi_place(int intoCurrent) {
+    MidiResult r = midiPend;
+    midiOpen = 0;
+    memset(&midiPend, 0, sizeof(midiPend));
     push_undo();
-    int k = pattern_new(&P);
-    if (k < 0) { midi_free(&r); setToast("Pattern limit reached"); return; }
-    const wchar_t *base = wcsrchr(path, L'\\');
-    base = base ? base + 1 : path;
-    char nm[24];
-    WideCharToMultiByte(CP_UTF8, 0, base, -1, nm, sizeof(nm), NULL, NULL);
-    nm[23] = 0;
-    char *dot = strrchr(nm, '.'); if (dot) *dot = 0;
-    snprintf(P.pat[k].name, 24, "%s", nm[0] ? nm : "MIDI");
-    if (r.bpm >= 40 && r.bpm <= 300) P.bpm = (float)r.bpm;
+    int k;
+    uint32_t off = 0;
+    if (intoCurrent) {
+        k = curpat;
+        if (pcSet && pcPat == curpat) off = pcTick;
+    } else {
+        k = pattern_new(&P);
+        if (k < 0) { midi_free(&r); setToast("Pattern limit reached"); return; }
+        snprintf(P.pat[k].name, 24, "%s", midiName[0] ? midiName : "MIDI");
+    }
+    if (r.bpm >= 40 && r.bpm <= 300 && !intoCurrent) P.bpm = (float)r.bpm;
     double sc = 16.0 / r.ppq;
-    uint32_t endT = (uint32_t)(r.endTick * sc + 0.5);
+    uint32_t endT = off + (uint32_t)(r.endTick * sc + 0.5);
     int bars = (int)((endT + TPB - 1) / TPB);
     if (bars < 1) bars = 1;
     if (bars > MAXBARS) bars = MAXBARS;
-    P.pat[k].bars = bars;
+    if (!intoCurrent || bars > P.pat[k].bars) P.pat[k].bars = bars;
+    bars = P.pat[k].bars;
     int gch[MIDI_MAXGROUPS], drumCh[8];
     for (int i = 0; i < 8; i++) drumCh[i] = -1;
     int chSkip = 0, noteSkip = 0, made = 0;
@@ -3107,7 +3102,7 @@ static void import_midi(const wchar_t *path) {
         int c, key = n->key;
         if (r.groups[n->group].chan == 9) {
             int pr = drum_preset(n->key);
-            if (drumCh[pr] < 0) {
+            if (drumCh[pr] == -1) {
                 drumCh[pr] = channel_add(&P, pr);
                 if (drumCh[pr] < 0) { drumCh[pr] = -2; chSkip++; }
                 else { P.ch[drumCh[pr]].spare[0] = 1; made++; }
@@ -3116,7 +3111,7 @@ static void import_midi(const wchar_t *path) {
             key = 60;
         } else c = gch[n->group];
         if (c < 0) { noteSkip++; continue; }
-        uint32_t st = (uint32_t)(n->start * sc + 0.5), ln = (uint32_t)(n->len * sc + 0.5);
+        uint32_t st = off + (uint32_t)(n->start * sc + 0.5), ln = (uint32_t)(n->len * sc + 0.5);
         if (ln < 1) ln = 1;
         if (st >= (uint32_t)bars * TPB) { noteSkip++; continue; }
         if (note_insert(&P, k, c, st, ln, key, n->vel) < 0) noteSkip++;
@@ -3124,7 +3119,7 @@ static void import_midi(const wchar_t *path) {
     midi_free(&r);
     curpat = k;
     for (int c = 0; c < P.nch; c++) if (PC(k, c) && P.ch[c].type != IT_SAMPLE) lane_fit(c);
-    if (P.nclips < MAXCLIPS) {
+    if (!intoCurrent && P.nclips < MAXCLIPS) {
         int tr = 0;
         for (int t = 0; t < PLTRACKS; t++) {
             int used = 0;
@@ -3135,10 +3130,56 @@ static void import_midi(const wchar_t *path) {
         P.clips[P.nclips++] = (Clip){(int16_t)tr, (int16_t)k, 0, 0};
     }
     songmode = 0; cmdSeek = 0; cmdPlay = 3; view = 4;
-    char msg[160];
-    if (chSkip || noteSkip) snprintf(msg, sizeof(msg), "%s loaded: %d sounds, %d bars at %.0f BPM (%d sounds / %d notes didn't fit)", what, made, bars, P.bpm, chSkip, noteSkip);
-    else snprintf(msg, sizeof(msg), "%s loaded: %d sounds, %d bars at %.0f BPM - shown in Pixie", what, made, bars, P.bpm);
+    char msg[180];
+    if (chSkip || noteSkip) snprintf(msg, sizeof(msg), "%s added to \"%s\": %d sounds (%d sounds / %d notes didn't fit)", midiWhat, P.pat[k].name, made, chSkip, noteSkip);
+    else snprintf(msg, sizeof(msg), "%s added to pattern \"%s\": %d new sounds, %d bars", midiWhat, P.pat[k].name, made, bars);
     setToast(msg);
+}
+
+static void import_midi(const wchar_t *path) {
+    const wchar_t *ext = wcsrchr(path, L'.');
+    int isXml = ext && (!_wcsicmp(ext, L".musicxml") || !_wcsicmp(ext, L".xml") || !_wcsicmp(ext, L".mxl"));
+    midiWhat = isXml ? "Sheet music" : "MIDI";
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) { setToast("Couldn't open that file"); return; }
+    fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
+    if (len <= 14 || len > 64L * 1024 * 1024) { fclose(f); setToast("That file looks broken"); return; }
+    unsigned char *b = malloc(len);
+    size_t got = fread(b, 1, len, f);
+    fclose(f);
+    MidiResult r;
+    SetCursor(LoadCursor(NULL, IDC_WAIT));
+    int ok = got == (size_t)len && (isXml ? musicxml_parse(b, len, &r) : midi_parse(b, len, &r));
+    free(b);
+    if (!ok) { midi_free(&r); setToast(isXml ? "No notes found - is it an uncorrupted MusicXML file?" : "No notes found in that MIDI file"); return; }
+    if (midiOpen) midi_free(&midiPend);
+    midiPend = r;
+    const wchar_t *base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    WideCharToMultiByte(CP_UTF8, 0, base, -1, midiName, sizeof(midiName), NULL, NULL);
+    midiName[23] = 0;
+    char *dot = strrchr(midiName, '.'); if (dot) *dot = 0;
+    midiOpen = 1;
+}
+
+static void midi_overlay(void) {
+    if (!midiOpen) return;
+    fill(0, 0, W, H, RGB(8, 9, 12));
+    int bw = 560, bh = 210, bx = W / 2 - bw / 2, by = H / 2 - bh / 2;
+    rrect(bx, by, bw, bh, 14, C_PANEL, C_ACC);
+    text(bx + 20, by + 16, strcmp(midiWhat, "MIDI") ? "IMPORT SHEET MUSIC" : "IMPORT MIDI", C_DIM, fSmall);
+    textl(bx + 20, by + 34, bw - 40, 26, midiName, C_TEXT, fBig);
+    char inf[120];
+    snprintf(inf, sizeof(inf), "%d notes, %d parts, %.0f BPM", midiPend.nnotes, midiPend.ngroups, midiPend.bpm);
+    text(bx + 20, by + 64, inf, C_DIM, fNorm);
+    int w = (bw - 60) / 2;
+    char into[64]; snprintf(into, sizeof(into), "Into \"%.18s\"", P.pat[curpat].name);
+    if (button(bx + 20, by + 96, w, 50, into, 1)) midi_place(1);
+    hint(bx + 20, by + 96, w, 50, (pcSet && pcPat == curpat) ? "Add the notes to the pattern you're on, starting at your paste spot" : "Add the notes to the pattern you're on, alongside your other sounds (starts at bar 1)");
+    if (button(bx + 40 + w, by + 96, w, 50, "As new pattern", 0)) midi_place(0);
+    hint(bx + 40 + w, by + 96, w, 50, "Put it in its own pattern (switch patterns with < > at the top)");
+    textc(bx, by + 156, bw, 20, (pcSet && pcPat == curpat) ? "Into this pattern starts at your pink paste spot" : "Tip: Shift+click a spot in Pixie / Piano Roll first to choose where it starts", C_DIM, fSmall);
+    if (button(bx + bw - 80, by + 12, 64, 24, "Cancel", 0)) { midiOpen = 0; midi_free(&midiPend); memset(&midiPend, 0, sizeof(midiPend)); }
 }
 
 // playlist
@@ -3650,6 +3691,7 @@ static void header(void) {
 static void handle_keys(void) {
     if (impOpen) { if (in.kp[VK_ESCAPE]) { impOpen = 0; free(impData); impData = NULL; } return; }
     if (restoreOpen) { if (in.kp[VK_ESCAPE]) restoreOpen = 0; return; }
+    if (midiOpen) { if (in.kp[VK_ESCAPE]) { midiOpen = 0; midi_free(&midiPend); memset(&midiPend, 0, sizeof(midiPend)); } if (in.kp[VK_RETURN]) midi_place(1); return; }
     if (editBuf) {
         for (int i = 0; i < in.ntyped; i++) {
             char ch = in.typed[i];
@@ -3748,7 +3790,7 @@ static void frame(void) {
     handle_keys();
     goBack = 0;
     int svLp = in.lp, svRp = in.rp, svMp = in.mp; float svW = in.wheel;
-    if (impOpen || restoreOpen) { in.lp = in.rp = in.mp = 0; in.wheel = 0; }
+    if (impOpen || restoreOpen || midiOpen) { in.lp = in.rp = in.mp = 0; in.wheel = 0; }
 
     fill(0, 0, W, H, C_BG);
     int top = 92, bottom = H - 26;
@@ -3765,6 +3807,7 @@ static void frame(void) {
     header();
     if (impOpen) { in.lp = svLp; in.rp = svRp; in.mp = svMp; in.wheel = svW; consumed = 0; import_overlay(); }
     else if (restoreOpen) { in.lp = svLp; in.rp = svRp; in.mp = svMp; in.wheel = svW; consumed = 0; restore_overlay(); }
+    else if (midiOpen) { in.lp = svLp; in.rp = svRp; in.mp = svMp; in.wheel = svW; consumed = 0; midi_overlay(); }
 
     fill(0, H - 24, W, 24, C_PANEL);
     line(0, H - 24, W, H - 24, C_LINE);
