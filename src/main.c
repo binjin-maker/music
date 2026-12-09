@@ -21,6 +21,7 @@
 #include <math.h>
 #include "engine.h"
 #include "build.h"
+#include "midi.h"
 
 #define REPO "binjin-maker/music"
 #define BRANCH "main"
@@ -408,6 +409,7 @@ static void new_project(void) {
 }
 
 static void ne_open(int slot, int a, int b);
+static void import_midi(const wchar_t *path);
 typedef struct PatClipS PatClip;
 static PatClip *pclip;
 static void pat_copy(void);
@@ -841,6 +843,8 @@ static int dropPending = 0;
 static int aSel = -1;
 
 static void import_file(const wchar_t *path) {
+    const wchar_t *ext = wcsrchr(path, L'.');
+    if (ext && (!_wcsicmp(ext, L".mid") || !_wcsicmp(ext, L".midi"))) { import_midi(path); return; }
     SetCursor(LoadCursor(NULL, IDC_WAIT));
     int fr = 0;
     short *d = decode_audio(path, &fr);
@@ -856,7 +860,7 @@ static void import_file(const wchar_t *path) {
 }
 static void do_import(void) {
     wchar_t path[MAX_PATH] = L"";
-    if (!file_dialog(0, path, L"Audio (*.wav;*.mp3;*.m4a;*.aac;*.flac;*.wma)\0*.wav;*.mp3;*.m4a;*.aac;*.flac;*.wma\0All Files\0*.*\0", NULL)) return;
+    if (!file_dialog(0, path, L"Audio or MIDI (*.wav;*.mp3;*.m4a;*.aac;*.flac;*.wma;*.mid;*.midi)\0*.wav;*.mp3;*.m4a;*.aac;*.flac;*.wma;*.mid;*.midi\0All Files\0*.*\0", NULL)) return;
     import_file(path);
 }
 static int add_sampler(int slot, const char *name) {
@@ -2754,6 +2758,108 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
     }
 }
 
+
+// ---------- MIDI import ----------
+static int gm_preset(int prog) {
+    if (prog < 0 || prog < 16) return 11;
+    if (prog < 24) return 9;
+    if (prog < 32) return 10;
+    if (prog < 40) return 7;
+    if (prog < 56) return 9;
+    if (prog < 88) return 8;
+    if (prog < 96) return 9;
+    return 11;
+}
+static int drum_preset(int key) {
+    switch (key) {
+    case 35: case 36: return 0;
+    case 38: case 40: return 1;
+    case 37: case 39: return 2;
+    case 42: case 44: return 3;
+    case 41: case 43: case 45: case 47: case 48: case 50: return 5;
+    default: return key >= 46 ? 4 : 3;
+    }
+}
+static void import_midi(const wchar_t *path) {
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) { setToast("Couldn't open that MIDI file"); return; }
+    fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
+    if (len <= 14 || len > 64L * 1024 * 1024) { fclose(f); setToast("That MIDI file looks broken"); return; }
+    unsigned char *b = malloc(len);
+    size_t got = fread(b, 1, len, f);
+    fclose(f);
+    MidiResult r;
+    int ok = got == (size_t)len && midi_parse(b, len, &r);
+    free(b);
+    if (!ok) { midi_free(&r); setToast("No notes found in that MIDI file"); return; }
+    push_undo();
+    int k = pattern_new(&P);
+    if (k < 0) { midi_free(&r); setToast("Pattern limit reached"); return; }
+    const wchar_t *base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    char nm[24];
+    WideCharToMultiByte(CP_UTF8, 0, base, -1, nm, sizeof(nm), NULL, NULL);
+    nm[23] = 0;
+    char *dot = strrchr(nm, '.'); if (dot) *dot = 0;
+    snprintf(P.pat[k].name, 24, "%s", nm[0] ? nm : "MIDI");
+    if (r.bpm >= 40 && r.bpm <= 300) P.bpm = (float)r.bpm;
+    double sc = 16.0 / r.ppq;
+    uint32_t endT = (uint32_t)(r.endTick * sc + 0.5);
+    int bars = (int)((endT + TPB - 1) / TPB);
+    if (bars < 1) bars = 1;
+    if (bars > MAXBARS) bars = MAXBARS;
+    P.pat[k].bars = bars;
+    int gch[MIDI_MAXGROUPS], drumCh[8];
+    for (int i = 0; i < 8; i++) drumCh[i] = -1;
+    int chSkip = 0, noteSkip = 0, made = 0;
+    for (int g = 0; g < r.ngroups; g++) {
+        gch[g] = -1;
+        if (!r.groups[g].count || r.groups[g].chan == 9) continue;
+        int c = channel_add(&P, gm_preset(r.groups[g].program));
+        if (c < 0) { chSkip++; continue; }
+        snprintf(P.ch[c].name, 24, "%s", r.groups[g].name);
+        P.ch[c].spare[0] = 1;
+        gch[g] = c; made++;
+    }
+    for (int i = 0; i < r.nnotes; i++) {
+        MidiNote *n = &r.notes[i];
+        int c, key = n->key;
+        if (r.groups[n->group].chan == 9) {
+            int pr = drum_preset(n->key);
+            if (drumCh[pr] < 0) {
+                drumCh[pr] = channel_add(&P, pr);
+                if (drumCh[pr] < 0) { drumCh[pr] = -2; chSkip++; }
+                else { P.ch[drumCh[pr]].spare[0] = 1; made++; }
+            }
+            c = drumCh[pr];
+            key = 60;
+        } else c = gch[n->group];
+        if (c < 0) { noteSkip++; continue; }
+        uint32_t st = (uint32_t)(n->start * sc + 0.5), ln = (uint32_t)(n->len * sc + 0.5);
+        if (ln < 1) ln = 1;
+        if (st >= (uint32_t)bars * TPB) { noteSkip++; continue; }
+        if (note_insert(&P, k, c, st, ln, key, n->vel) < 0) noteSkip++;
+    }
+    midi_free(&r);
+    curpat = k;
+    for (int c = 0; c < P.nch; c++) if (PC(k, c) && P.ch[c].type != IT_SAMPLE) lane_fit(c);
+    if (P.nclips < MAXCLIPS) {
+        int tr = 0;
+        for (int t = 0; t < PLTRACKS; t++) {
+            int used = 0;
+            for (int i = 0; i < P.nclips; i++) if (P.clips[i].track == t) used = 1;
+            for (int i = 0; i < P.naclips; i++) if (P.aclips[i].track == t) used = 1;
+            if (!used) { tr = t; break; }
+        }
+        P.clips[P.nclips++] = (Clip){(int16_t)tr, (int16_t)k, 0, 0};
+    }
+    songmode = 0; cmdSeek = 0; cmdPlay = 3; view = 4;
+    char msg[160];
+    if (chSkip || noteSkip) snprintf(msg, sizeof(msg), "MIDI loaded: %d sounds, %d bars at %.0f BPM (%d sounds / %d notes didn't fit)", made, bars, P.bpm, chSkip, noteSkip);
+    else snprintf(msg, sizeof(msg), "MIDI loaded: %d sounds, %d bars at %.0f BPM - shown in Pixie", made, bars, P.bpm);
+    setToast(msg);
+}
+
 // playlist
 static float plZoom = 70;
 static int plScrollX = 0, plScrollY = 0;
@@ -3124,7 +3230,7 @@ static void header(void) {
     struct { const char *n; int id; } fb[] = {{"New", 1}, {"Open", 2}, {"Save", 3}, {"Save As", 4}, {"Export WAV", 5}, {"Import Audio", 8}, {"Library", 9}, {"Note Editor", 10}, {"Undo", 6}, {"Redo", 7}};
     for (int i = 0; i < 10; i++) {
         int w = textw(fb[i].n, fNorm) + 20;
-        if (fb[i].id == 8) hint(x, 5, w, 24, "Import a WAV / MP3 as a sound or a track (or drag a file onto the window)");
+        if (fb[i].id == 8) hint(x, 5, w, 24, "Import a WAV / MP3 (sound or track) or a MIDI file (notes) - or drag a file onto the window");
         if (i == 8) x += 14;
         if (button(x, 5, w, 24, fb[i].n, (fb[i].id == 9 && view == 5) || (fb[i].id == 10 && view == 6))) {
             switch (fb[i].id) {

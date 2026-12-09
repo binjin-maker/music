@@ -44,6 +44,15 @@ Click **Import Audio** or drag a file onto the window. It handles WAV, MP3, M4A/
 
 Saved `.pulse` files include their audio, so projects are self-contained.
 
+## MIDI import
+
+Click **Import Audio** or drag a `.mid` file onto the window, and every note comes in as a new pattern.
+
+- Each MIDI track or channel becomes its own sound. The General MIDI instrument picks the closest preset (piano → Keys, bass → Bass, strings → Pad, leads → Lead, and so on).
+- The drum channel splits into Kick, Snare, Clap, Hat, Open Hat and Tom.
+- The tempo is copied over, the pattern is sized to fit the whole song, and it's placed in the Playlist.
+- It opens in **Pixie** with every part in its own lane, with key ranges fitted automatically.
+
 ## Note Editor (F3)
 
 A waveform editor for any imported sound or track. Open it from the **Note Editor** button, a sampler's **Edit** button, or a track clip's **Edit** button (which preselects that clip's region).
