@@ -68,6 +68,10 @@ A waveform editor for any imported sound or track. Open it from the **Note Edito
 - **New Sound** turns the selection into a new sampler instrument. **To Library** saves it for later.
 - Edits change that sound everywhere it's used. Ctrl+Z undoes them.
 
+## Backups
+
+Pulse saves a backup every minute while you're editing, and keeps the last 30. Open **Library → Restore backup...** to jump back to any of them (Ctrl+Z undoes a restore). They live in `%APPDATA%\\Pulse\\history`.
+
 ## Library (F4)
 
 Everything you import is saved to the **Library** automatically and stays there across all projects. You can also save note clips: select notes in the Piano Roll or Pixie and press **Ctrl+L** (or the "Save sel" button). From the Library you can drop any audio back in as a Sound or a Track, or paste a note clip into the current pattern. Click a name to rename it. Everything lives in `%APPDATA%\Pulse`.
@@ -84,7 +88,8 @@ Synths: Bass, Lead, Pad, Pluck, Keys, Supersaw, Sub, Goat Pluck (bouncy square p
 - **Drag a selected note's right edge** (or double-click and drag): every selected note gets longer or shorter by the same amount, and their start spacing doesn't change.
 - **Shift+click an empty square**: set the **paste spot** (pink marker). Ctrl+V pastes there, on that sound's lane, keeping the original pitches. The spot moves forward after each paste so you can chain them, the pattern grows if needed, and Esc clears it.
 - **Ctrl+C / Ctrl+X / Ctrl+V**: copy / cut / paste. Pasting into the same pattern drops the notes right after the copied block (paste again to keep going). In the Piano Roll it pastes onto the current sound; in Pixie each note goes back to its own sound.
-- **Ctrl+A**: select all. **Delete**: delete the selection. **Esc**: deselect.
+- **Ctrl+A**: select all. **Delete** or **Backspace**: delete the selection. **Esc**: deselect.
+- The selection clears when you switch view, sound or pattern, so a leftover selection can never get deleted by accident.
 - Clicking empty space without Shift deselects.
 
 ## Keys

@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 #include "engine.h"
 #include "build.h"
 #include "midi.h"
@@ -82,7 +83,7 @@ static PrevEv pq[64];
 static int npq = 0;
 
 static wchar_t curFile[MAX_PATH] = L"";
-static int dirty = 0, userEdited = 0, autosaveDirty = 0;
+static int dirty = 0, userEdited = 0, autosaveDirty = 0, backupDirty = 0;
 static wchar_t dataDir[MAX_PATH], sessionPath[MAX_PATH], sessionPathTxt[MAX_PATH];
 static wchar_t exePath[MAX_PATH], newPath[MAX_PATH], oldPath[MAX_PATH];
 static DWORD startTime;
@@ -130,7 +131,7 @@ static void push_undo(void) {
     uTop = (uTop + 1) % NUNDO;
     if (uCount < NUNDO) uCount++;
     rCount = 0;
-    dirty = 1; userEdited = 1; autosaveDirty = 1;
+    dirty = 1; userEdited = 1; autosaveDirty = 1; backupDirty = 1;
 }
 static void begin_edit(void) { if (!gestureUndo) { push_undo(); gestureUndo = 1; } }
 static void do_undo(void) {
@@ -451,6 +452,8 @@ static void new_project(void) {
 }
 
 static void ne_open(int slot, int a, int b);
+static int keepSel = 0, restoreOpen = 0;
+static int lastCopyKind = 0;
 static void lane_fit(int c);
 static void import_midi(const wchar_t *path);
 typedef struct PatClipS PatClip;
@@ -1042,6 +1045,83 @@ static void draw_wave(int s, int x, int y, int w, int h, int srcOff, int len, in
     }
 }
 
+
+// ---------- rolling backups ----------
+#define MAXBK 30
+static wchar_t bkNames[64][64];
+static int nbk = 0;
+static void bk_dir(wchar_t *out) { swprintf(out, MAX_PATH, L"%ls\\history", dataDir); }
+static int bk_cmp(const void *a, const void *b) { return wcscmp((const wchar_t *)b, (const wchar_t *)a); }
+static void bk_list(void) {
+    wchar_t d[MAX_PATH], pat[MAX_PATH];
+    bk_dir(d);
+    swprintf(pat, MAX_PATH, L"%ls\\b*.pulse", d);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    nbk = 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        do { if (nbk < 64) { wcsncpy(bkNames[nbk], fd.cFileName, 63); bkNames[nbk][63] = 0; nbk++; } } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    qsort(bkNames, nbk, sizeof(bkNames[0]), bk_cmp);
+}
+static void backup_now(void) {
+    wchar_t d[MAX_PATH], p[MAX_PATH];
+    bk_dir(d);
+    CreateDirectoryW(d, NULL);
+    swprintf(p, MAX_PATH, L"%ls\\b%010lu.pulse", d, (unsigned long)time(NULL));
+    if (!save_to(p, &P, 0)) return;
+    backupDirty = 0;
+    bk_list();
+    for (int i = MAXBK; i < nbk; i++) { swprintf(p, MAX_PATH, L"%ls\\%ls", d, bkNames[i]); DeleteFileW(p); }
+    if (nbk > MAXBK) nbk = MAXBK;
+}
+static int bkScroll = 0;
+static void restore_overlay(void) {
+    if (!restoreOpen) return;
+    fill(0, 0, W, H, RGB(8, 9, 12));
+    int bw = 560, bh = H - 160, bx = W / 2 - bw / 2, by = 80;
+    rrect(bx, by, bw, bh, 14, C_PANEL, C_ACC);
+    text(bx + 20, by + 14, "RESTORE A BACKUP", C_DIM, fSmall);
+    textl(bx + 20, by + 30, bw - 120, 22, "Saved automatically every minute while you work (last 30). Ctrl+Z undoes a restore.", C_DIM, fSmall);
+    if (button(bx + bw - 84, by + 12, 70, 26, "Close", 0)) { restoreOpen = 0; return; }
+    int ly = by + 60, lh = bh - 70;
+    if (!nbk) textc(bx, ly + 20, bw, 30, "No backups yet - they start once you've edited for a minute", C_DIM, fNorm);
+    if (hit(bx, ly, bw, lh) && in.wheel) bkScroll -= (int)(in.wheel * 40);
+    int mx = nbk * 40 - lh; if (mx < 0) mx = 0;
+    if (bkScroll > mx) bkScroll = mx;
+    if (bkScroll < 0) bkScroll = 0;
+    clip(bx + 1, ly, bw - 2, lh);
+    for (int i = 0; i < nbk; i++) {
+        int y = ly + i * 40 - bkScroll;
+        if (y + 36 < ly || y > ly + lh) continue;
+        unsigned long t = wcstoul(bkNames[i] + 1, NULL, 10);
+        time_t tt = (time_t)t;
+        struct tm *lt = localtime(&tt);
+        char when[64];
+        if (lt) strftime(when, sizeof(when), "%a %b %d   %I:%M:%S %p", lt); else snprintf(when, sizeof(when), "%lu", t);
+        long ago = (long)(time(NULL) - tt);
+        char ag[32];
+        if (ago < 60) snprintf(ag, sizeof(ag), "just now"); else if (ago < 3600) snprintf(ag, sizeof(ag), "%ld min ago", ago / 60); else snprintf(ag, sizeof(ag), "%ld h ago", ago / 3600);
+        rrect(bx + 12, y, bw - 24, 36, 8, C_PANEL2, C_LINE);
+        text(bx + 24, y + 9, when, C_TEXT, fBold);
+        text(bx + 300, y + 10, ag, C_DIM, fNorm);
+        if (y >= ly && y + 36 <= ly + lh && button(bx + bw - 110, y + 5, 86, 26, "Restore", 0)) {
+            wchar_t d[MAX_PATH], p[MAX_PATH];
+            bk_dir(d);
+            swprintf(p, MAX_PATH, L"%ls\\%ls", d, bkNames[i]);
+            static Project tmp;
+            if (load_from(p, &tmp)) {
+                push_undo();
+                memcpy(&P, &tmp, sizeof(Project));
+                restoreOpen = 0;
+                setToast("Backup restored (Ctrl+Z to undo)");
+            } else setToast("That backup couldn't be read");
+        }
+    }
+    unclip();
+}
+
 // ---------- updater ----------
 static int http_get(const char *host, const char *path, const char *hdrs, char **out, int *outLen, int *status, char *etag, int etagCap) {
     *out = NULL; *outLen = 0; *status = 0;
@@ -1376,9 +1456,15 @@ static void view_rack(int X, int Y, int Wd, int Hd) {
         int bx2 = X + gw - 418 - 300;
         if (button(bx2, Y + 5, 72, 24, "Copy pat", 0)) pat_copy();
         hint(bx2, Y + 5, 72, 24, "Copy this whole pattern (Ctrl+C) - paste it into any pattern or project");
-        if (button(bx2 + 76, Y + 5, 74, 24, "Paste pat", 0)) { pat_paste_clip(pclip, 0); }
+        if (button(bx2 + 76, Y + 5, 74, 24, "Paste pat", 0)) {
+            if (lastCopyKind == 2) pat_paste_clip(pclip, 0);
+            else setToast("Use Copy pat first");
+        }
         hint(bx2 + 76, Y + 5, 74, 24, "Paste the copied pattern as a new pattern (Ctrl+V)");
-        if (button(bx2 + 154, Y + 5, 78, 24, "Paste here", 0)) { pat_paste_clip(pclip, 1); }
+        if (button(bx2 + 154, Y + 5, 78, 24, "Paste here", 0)) {
+            if (lastCopyKind == 2) pat_paste_clip(pclip, 1);
+            else setToast("Use Copy pat first - Paste here replaces this pattern with a copied pattern");
+        }
         hint(bx2 + 154, Y + 5, 78, 24, "Replace this pattern with the copied one");
         if (button(bx2 + 236, Y + 5, 56, 24, "Save", 0)) pat_to_library();
         hint(bx2 + 236, Y + 5, 56, 24, "Save this pattern to the Library - use it in any project later");
@@ -1624,6 +1710,7 @@ static void sel_copy(int cut) {
         push_undo();
         for (int c = 0; c < P.nch; c++) if (in_scope(c)) for (int i = PC(curpat, c) - 1; i >= 0; i--) if (PN(curpat, c)[i].pad0) note_remove(&P, curpat, c, i);
     }
+    lastCopyKind = 1;
     char b[64]; snprintf(b, sizeof(b), "%s %d note%s", cut ? "Cut" : "Copied", cbN, cbN == 1 ? "" : "s"); setToast(b);
 }
 static int pcSet = 0, pcCh = -1, pcPat = -1;
@@ -1661,6 +1748,7 @@ static void sel_paste(void) {
         placed++;
     }
     cbMin = off; cbPat = curpat;
+    keepSel = 1;
     if (useSpot) { uint32_t span = cbSpan < 1 ? 1 : cbSpan; pcTick = off + ((span + 15) / 16) * 16; }
     char b[96];
     if (skipped) snprintf(b, sizeof(b), "Pasted %d (%d didn't fit)", placed, skipped);
@@ -1724,12 +1812,13 @@ static void pat_copy(void) {
     if (!pclip) pclip = malloc(sizeof(PatClip));
     pat_capture(curpat, pclip);
     if (!pclip->n) { setToast("This pattern is empty"); return; }
+    lastCopyKind = 2;
     char b[80]; snprintf(b, sizeof(b), "Copied pattern \"%s\" (%d notes) - paste it in any pattern or project", pclip->name, pclip->n); setToast(b);
 }
 static int pat_paste_clip(PatClip *pc, int intoCurrent) {
     if (!pc || !pc->n) { setToast("Nothing copied - use Copy pat first"); return 0; }
     push_undo();
-    int k = curpat;
+    int k = curpat, origPat = curpat;
     if (!intoCurrent) {
         k = pattern_new(&P);
         if (k < 0) { setToast("Pattern limit reached"); return 0; }
@@ -1771,7 +1860,8 @@ static int pat_paste_clip(PatClip *pc, int intoCurrent) {
     curpat = k;
     char b[96];
     if (skipped) snprintf(b, sizeof(b), "Pasted pattern (%d notes skipped)", skipped);
-    else snprintf(b, sizeof(b), intoCurrent ? "Pasted into this pattern" : "Pasted as new pattern \"%s\"", P.pat[k].name);
+    else if (intoCurrent) snprintf(b, sizeof(b), "Pasted into this pattern (Ctrl+Z to undo)");
+    else snprintf(b, sizeof(b), "Made NEW pattern \"%.20s\" - \"%.20s\" is untouched (use < > to switch back)", P.pat[k].name, P.pat[origPat].name);
     setToast(b);
     return 1;
 }
@@ -1882,7 +1972,11 @@ static void view_library(int X, int Y, int Wd, int Hd) {
         rrect(x, Y, cw, Hd, 10, C_PANEL, C_LINE);
         text(x + 14, Y + 10, col == 0 ? "LIBRARY - AUDIO" : "LIBRARY - NOTES & PATTERNS", col == 0 ? RGB(94, 234, 212) : C_HOT, fSmall);
         if (col == 0 && button(x + cw - 130, Y + 5, 118, 24, "Import Audio...", 0)) do_import();
-        if (col == 1) textl(x + 200, Y + 4, cw - 210, 24, "Ctrl+L saves selected notes, Rack > Save saves a pattern", C_DIM, fSmall);
+        if (col == 1) {
+            if (button(x + cw - 150, Y + 5, 138, 24, "Restore backup...", 0)) { bk_list(); bkScroll = 0; restoreOpen = 1; }
+            hint(x + cw - 150, Y + 5, 138, 24, "Go back to an automatic backup from the last 30 minutes");
+            textl(x + 220, Y + 4, cw - 380, 24, "Ctrl+L saves notes, Rack > Save saves a pattern", C_DIM, fSmall);
+        }
         int ly = Y + 38, lh = Hd - 44;
         if (hit(x, ly, cw, lh) && in.wheel) libScroll[col] -= (int)(in.wheel * 40);
         int cnt = 0;
@@ -3313,6 +3407,7 @@ static void view_mixer(int X, int Y, int Wd, int Hd) {
 }
 
 static void go_back(void) {
+    keepSel = 0;
     if (!nhist) { setToast("Nothing to go back to"); return; }
     Loc l = hist[--nhist];
     view = l.view; curpat = l.pat; selch = l.ch;
@@ -3326,6 +3421,8 @@ static void track_history(void) {
     Loc cur = {view, curpat, selch};
     if (lastLoc.view < 0) { lastLoc = cur; return; }
     if (cur.view == lastLoc.view && cur.pat == lastLoc.pat && cur.ch == lastLoc.ch) return;
+    if (keepSel) keepSel = 0;
+    else for (int i = 0; i < P.npool; i++) P.pool[i].pad0 = 0;
     if (nhist == 64) { memmove(hist, hist + 1, sizeof(Loc) * 63); nhist--; }
     hist[nhist++] = lastLoc;
     lastLoc = cur;
@@ -3470,6 +3567,7 @@ static void header(void) {
 
 static void handle_keys(void) {
     if (impOpen) { if (in.kp[VK_ESCAPE]) { impOpen = 0; free(impData); impData = NULL; } return; }
+    if (restoreOpen) { if (in.kp[VK_ESCAPE]) restoreOpen = 0; return; }
     if (editBuf) {
         for (int i = 0; i < in.ntyped; i++) {
             char ch = in.typed[i];
@@ -3482,7 +3580,8 @@ static void handle_keys(void) {
         return;
     }
     if (in.kp[VK_SPACE]) cmdPlay = playing ? 3 : 1;
-    if (in.kp[VK_BACK] || goBack) go_back();
+    if (in.kp[VK_BACK] && (view == 1 || view == 4) && sel_count()) sel_delete();
+    else if (in.kp[VK_BACK] || goBack) go_back();
     if (in.kp[VK_F5]) view = 2;
     if (in.kp[VK_F6]) view = 0;
     if (in.kp[VK_F7]) view = 1;
@@ -3507,7 +3606,11 @@ static void handle_keys(void) {
         }
         if (view == 0 || view == 2) {
             if (in.kp['C']) pat_copy();
-            if (in.kp['V']) pat_paste_clip(pclip, 0);
+            if (in.kp['V']) {
+                if (lastCopyKind == 1) setToast("You copied notes - paste them in the Piano Roll or Pixie (Shift+click a spot, then Ctrl+V)");
+                else if (lastCopyKind == 2) pat_paste_clip(pclip, 0);
+                else setToast("Nothing copied yet - Copy pat copies the whole pattern");
+            }
         }
         if (view == 6 && in.kp['A'] && neSlot >= 0) { selA = 0; selB = scache[neSlot].frames; }
         return;
@@ -3563,7 +3666,7 @@ static void frame(void) {
     handle_keys();
     goBack = 0;
     int svLp = in.lp, svRp = in.rp, svMp = in.mp; float svW = in.wheel;
-    if (impOpen) { in.lp = in.rp = in.mp = 0; in.wheel = 0; }
+    if (impOpen || restoreOpen) { in.lp = in.rp = in.mp = 0; in.wheel = 0; }
 
     fill(0, 0, W, H, C_BG);
     int top = 92, bottom = H - 26;
@@ -3579,6 +3682,7 @@ static void frame(void) {
     }
     header();
     if (impOpen) { in.lp = svLp; in.rp = svRp; in.mp = svMp; in.wheel = svW; consumed = 0; import_overlay(); }
+    else if (restoreOpen) { in.lp = svLp; in.rp = svRp; in.mp = svMp; in.wheel = svW; consumed = 0; restore_overlay(); }
 
     fill(0, H - 24, W, 24, C_PANEL);
     line(0, H - 24, W, H - 24, C_LINE);
@@ -3794,11 +3898,14 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, LPWSTR cmdline, int show) {
 
         if (updState == 3 && !userEdited && GetTickCount() - startTime < 20000) apply_update_and_restart();
         if (autosaveDirty && GetTickCount() - lastAuto > 30000) { autosave(); lastAuto = GetTickCount(); }
+        static DWORD lastBk = 0;
+        if (!lastBk) lastBk = GetTickCount();
+        if (backupDirty && GetTickCount() - lastBk > 60000) { backup_now(); lastBk = GetTickCount(); }
 
         DWORD el = GetTickCount() - t0;
         if (el < 15) Sleep(15 - el);
     }
-    if (!noFinalSave) autosave();
+    if (!noFinalSave) { autosave(); if (backupDirty) backup_now(); }
     if (updState == 3) swap_in_update();
     WaitForSingleObject(audioThread, 500);
     DestroyWindow(hwnd);
