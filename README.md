@@ -26,6 +26,8 @@ After that it keeps itself updated (see below).
 | F5 | **Playlist** | Pick a pattern on the left, then click the grid to place it. Drag clips to move them, right-click to delete. Click the timeline to jump there. 16 tracks with mute. |
 | F9 | **Mixer** | Master + 8 inserts with fader, meters, pan, low-pass filter, ping-pong delay and reverb send. Mute/solo on each insert. |
 
+**Moving patterns around:** in the Rack, **Copy pat** (Ctrl+C) copies the whole pattern, including its sounds' settings and samples. **Paste pat** (Ctrl+V) adds it as a new pattern, in this project or in any other project you open. Sounds with the same name get reused, and missing ones are recreated. **Paste here** replaces the current pattern. **Save** puts the pattern in the Library for later.
+
 **PAT** loops the current pattern and **SONG** plays the playlist.
 
 Pattern length: pick 1/2/4/8 bars or type any length up to 9999 bars into the box next to them. Up to 32,768 notes per project. The playlist also pans with the middle mouse button.

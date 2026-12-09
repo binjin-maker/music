@@ -408,6 +408,11 @@ static void new_project(void) {
 }
 
 static void ne_open(int slot, int a, int b);
+typedef struct PatClipS PatClip;
+static PatClip *pclip;
+static void pat_copy(void);
+static int pat_paste_clip(PatClip *pc, int intoCurrent);
+static void pat_to_library(void);
 // ---------- file io ----------
 typedef struct { char file[48]; short *data; int frames; float *pmin, *pmax; int npk; } SCache;
 static SCache scache[MAXSMP];
@@ -1312,8 +1317,20 @@ static void view_rack(int X, int Y, int Wd, int Hd) {
     rrect(X, Y, gw, Hd, 10, C_PANEL, C_LINE);
     text(X + 14, Y + 10, "CHANNEL RACK", C_DIM, fSmall);
     char pn[64]; snprintf(pn, sizeof(pn), "%s", pt->name);
-    text(X + 120, Y + 7, pn, patColor(curpat), fBold);
+    textl(X + 120, Y + 5, gw - 418 - 300 - 130, 24, pn, patColor(curpat), fBold);
     bars_picker(X + gw - 418, Y + 5, K);
+    {
+        int bx2 = X + gw - 418 - 300;
+        if (button(bx2, Y + 5, 72, 24, "Copy pat", 0)) pat_copy();
+        hint(bx2, Y + 5, 72, 24, "Copy this whole pattern (Ctrl+C) - paste it into any pattern or project");
+        if (button(bx2 + 76, Y + 5, 74, 24, "Paste pat", 0)) { pat_paste_clip(pclip, 0); }
+        hint(bx2 + 76, Y + 5, 74, 24, "Paste the copied pattern as a new pattern (Ctrl+V)");
+        if (button(bx2 + 154, Y + 5, 78, 24, "Paste here", 0)) { pat_paste_clip(pclip, 1); }
+        hint(bx2 + 154, Y + 5, 78, 24, "Replace this pattern with the copied one");
+        if (button(bx2 + 236, Y + 5, 56, 24, "Save", 0)) pat_to_library();
+        hint(bx2 + 236, Y + 5, 56, 24, "Save this pattern to the Library - use it in any project later");
+        pt = &P.pat[curpat]; K = curpat;
+    }
     if (button(X + gw - 180, Y + 5, 80, 24, "Clone pat", 0)) {
         begin_edit();
         int n = pattern_new(&P);
@@ -1599,6 +1616,132 @@ static int box_hit(int bx0, int by0, int bx1, int by1, int x, int y, int w, int 
 }
 
 
+
+// ---------- pattern clipboard (works across patterns and projects) ----------
+struct PatClipS {
+    uint32_t magic;
+    int bars, nch, n;
+    char name[24];
+    Channel ch[MAXCH];
+    char smpFile[MAXCH][48], smpName[MAXCH][40];
+    int smpFrames[MAXCH];
+    ClipNote notes[MAXGRP];
+};
+static PatClip *pclip = NULL;
+
+static void pat_capture(int k, PatClip *pc) {
+    memset(pc, 0, sizeof(*pc));
+    pc->magic = 0x50415443;
+    pc->bars = P.pat[k].bars;
+    snprintf(pc->name, 24, "%s", P.pat[k].name);
+    for (int c = 0; c < P.nch; c++) {
+        if (!PC(k, c)) continue;
+        int i = pc->nch++;
+        pc->ch[i] = P.ch[c];
+        if (P.ch[c].type == IT_SAMPLE) {
+            int sl = (int)P.ch[c].spare[3] - 1;
+            if (sl >= 0 && sl < MAXSMP) {
+                snprintf(pc->smpFile[i], 48, "%s", P.smp[sl].file);
+                snprintf(pc->smpName[i], 40, "%s", P.smp[sl].name);
+                pc->smpFrames[i] = P.smp[sl].frames;
+            }
+        }
+        Note *ns = PN(k, c);
+        for (int j = 0; j < PC(k, c) && pc->n < MAXGRP; j++)
+            pc->notes[pc->n++] = (ClipNote){(short)i, ns[j].start, ns[j].len, ns[j].key, ns[j].vel};
+    }
+}
+static void pat_copy(void) {
+    if (!pclip) pclip = malloc(sizeof(PatClip));
+    pat_capture(curpat, pclip);
+    if (!pclip->n) { setToast("This pattern is empty"); return; }
+    char b[80]; snprintf(b, sizeof(b), "Copied pattern \"%s\" (%d notes) - paste it in any pattern or project", pclip->name, pclip->n); setToast(b);
+}
+static int pat_paste_clip(PatClip *pc, int intoCurrent) {
+    if (!pc || !pc->n) { setToast("Nothing copied - use Copy pat first"); return 0; }
+    push_undo();
+    int k = curpat;
+    if (!intoCurrent) {
+        k = pattern_new(&P);
+        if (k < 0) { setToast("Pattern limit reached"); return 0; }
+        snprintf(P.pat[k].name, 24, "%.18s copy", pc->name);
+    } else for (int c = 0; c < MAXCH; c++) notes_clear(&P, k, c);
+    P.pat[k].bars = pc->bars;
+    int map[MAXCH];
+    for (int i = 0; i < pc->nch; i++) {
+        Channel *src = &pc->ch[i];
+        int found = -1;
+        for (int c = 0; c < P.nch; c++) {
+            if (strcmp(P.ch[c].name, src->name) || P.ch[c].type != src->type) continue;
+            if (src->type == IT_SAMPLE) {
+                int sl = (int)P.ch[c].spare[3] - 1;
+                if (sl < 0 || sl >= MAXSMP || strcmp(P.smp[sl].file, pc->smpFile[i])) continue;
+            }
+            found = c; break;
+        }
+        if (found < 0) {
+            int n = channel_add(&P, 0);
+            if (n < 0) { setToast("Channel limit reached - some sounds skipped"); map[i] = -1; continue; }
+            int col = P.ch[n].color, mix = P.ch[n].mix;
+            P.ch[n] = *src;
+            P.ch[n].color = col; P.ch[n].mix = mix;
+            if (src->type == IT_SAMPLE) {
+                int sl = pc->smpFile[i][0] ? slot_from_file(pc->smpFile[i], pc->smpName[i], pc->smpFrames[i]) : -1;
+                P.ch[n].spare[3] = (float)(sl + 1);
+            }
+            found = n;
+        }
+        map[i] = found;
+    }
+    int skipped = 0;
+    for (int j = 0; j < pc->n; j++) {
+        ClipNote *cn = &pc->notes[j];
+        if (cn->ch < 0 || cn->ch >= pc->nch || map[cn->ch] < 0) { skipped++; continue; }
+        if (note_insert(&P, k, map[cn->ch], cn->start, cn->len, cn->key, cn->vel) < 0) { skipped++; }
+    }
+    curpat = k;
+    char b[96];
+    if (skipped) snprintf(b, sizeof(b), "Pasted pattern (%d notes skipped)", skipped);
+    else snprintf(b, sizeof(b), intoCurrent ? "Pasted into this pattern" : "Pasted as new pattern \"%s\"", P.pat[k].name);
+    setToast(b);
+    return 1;
+}
+static void pat_to_library(void) {
+    if (!libLoaded) lib_load();
+    PatClip *pc = malloc(sizeof(PatClip));
+    pat_capture(curpat, pc);
+    if (!pc->n) { free(pc); setToast("This pattern is empty"); return; }
+    if (nlib >= MAXLIB) { free(pc); setToast("Library is full"); return; }
+    char file[48]; snprintf(file, sizeof(file), "p%08lx%04x.pattern", (unsigned long)GetTickCount(), (unsigned)(rand() & 0xFFFF));
+    wchar_t p[MAX_PATH];
+    swprintf(p, MAX_PATH, L"%ls\\samples", dataDir); CreateDirectoryW(p, NULL);
+    sample_path(file, p);
+    FILE *f = _wfopen(p, L"wb");
+    if (!f) { free(pc); setToast("Couldn't write to the Library"); return; }
+    fwrite(pc, sizeof(PatClip), 1, f);
+    fclose(f);
+    LibEntry *e = &lib[nlib++];
+    memset(e, 0, sizeof(*e));
+    e->type = 2; e->nnotes = pc->n; snprintf(e->file, 48, "%s", file);
+    snprintf(e->name, 40, "%s", pc->name);
+    lib_save();
+    free(pc);
+    setToast("Pattern saved to the Library");
+}
+static void lib_use_pattern(LibEntry *e) {
+    wchar_t p[MAX_PATH]; sample_path(e->file, p);
+    FILE *f = _wfopen(p, L"rb");
+    if (!f) { setToast("Pattern file missing"); return; }
+    PatClip *pc = malloc(sizeof(PatClip));
+    int ok = fread(pc, sizeof(PatClip), 1, f) == 1 && pc->magic == 0x50415443 && pc->nch >= 0 && pc->nch <= MAXCH && pc->n >= 0 && pc->n <= MAXGRP;
+    fclose(f);
+    if (ok) {
+        for (int i = 0; i < pc->nch; i++) { pc->ch[i].name[23] = 0; pc->smpFile[i][47] = 0; pc->smpName[i][39] = 0; }
+        if (pat_paste_clip(pc, 0)) view = 0;
+    } else setToast("Pattern file is from an incompatible version");
+    free(pc);
+}
+
 static void lib_save_notes(void) {
     if (!libLoaded) lib_load();
     int saveView = view;
@@ -1668,13 +1811,13 @@ static void view_library(int X, int Y, int Wd, int Hd) {
     for (int col = 0; col < 2; col++) {
         int x = X + col * (cw + 10);
         rrect(x, Y, cw, Hd, 10, C_PANEL, C_LINE);
-        text(x + 14, Y + 10, col == 0 ? "LIBRARY - AUDIO" : "LIBRARY - NOTES", col == 0 ? RGB(94, 234, 212) : C_HOT, fSmall);
+        text(x + 14, Y + 10, col == 0 ? "LIBRARY - AUDIO" : "LIBRARY - NOTES & PATTERNS", col == 0 ? RGB(94, 234, 212) : C_HOT, fSmall);
         if (col == 0 && button(x + cw - 130, Y + 5, 118, 24, "Import Audio...", 0)) do_import();
-        if (col == 1) textl(x + 150, Y + 4, cw - 160, 24, "Select notes in Piano Roll / Pixie and press Ctrl+L", C_DIM, fSmall);
+        if (col == 1) textl(x + 200, Y + 4, cw - 210, 24, "Ctrl+L saves selected notes, Rack > Save saves a pattern", C_DIM, fSmall);
         int ly = Y + 38, lh = Hd - 44;
         if (hit(x, ly, cw, lh) && in.wheel) libScroll[col] -= (int)(in.wheel * 40);
         int cnt = 0;
-        for (int i = 0; i < nlib; i++) if (lib[i].type == col) cnt++;
+        for (int i = 0; i < nlib; i++) if ((lib[i].type ? 1 : 0) == col) cnt++;
         int mx = cnt * 46 - lh; if (mx < 0) mx = 0;
         if (libScroll[col] > mx) libScroll[col] = mx;
         if (libScroll[col] < 0) libScroll[col] = 0;
@@ -1683,7 +1826,7 @@ static void view_library(int X, int Y, int Wd, int Hd) {
         int k = 0;
         for (int i = 0; i < nlib; i++) {
             LibEntry *e = &lib[i];
-            if (e->type != col) continue;
+            if ((e->type ? 1 : 0) != col) continue;
             int ry = ly + k * 46 - libScroll[col];
             k++;
             if (ry + 42 < ly || ry > ly + lh) continue;
@@ -1693,7 +1836,7 @@ static void view_library(int X, int Y, int Wd, int Hd) {
             else textl(x + 22, ry + 8, cw - 330, 26, e->name, C_TEXT, fBold);
             char inf[32];
             if (col == 0) snprintf(inf, sizeof(inf), "%.1fs", e->frames / (double)SR);
-            else snprintf(inf, sizeof(inf), "%d notes", e->nnotes);
+            else snprintf(inf, sizeof(inf), e->type == 2 ? "pattern, %d notes" : "%d notes", e->nnotes);
             text(x + cw - 306, ry + 13, inf, C_DIM, fSmall);
             if (!vis) continue;
             int bx = x + cw - 240;
@@ -1701,7 +1844,8 @@ static void view_library(int X, int Y, int Wd, int Hd) {
                 if (button(bx, ry + 8, 70, 26, "Sound", 0)) lib_use_audio(e, 0);
                 if (button(bx + 74, ry + 8, 70, 26, "Track", 0)) lib_use_audio(e, 1);
             } else {
-                if (button(bx, ry + 8, 144, 26, "Paste into pattern", 0)) lib_use_notes(e);
+                if (e->type == 2) { if (button(bx, ry + 8, 144, 26, "Add as new pattern", 0)) lib_use_pattern(e); }
+                else if (button(bx, ry + 8, 144, 26, "Paste into pattern", 0)) lib_use_notes(e);
             }
             if (button(bx + 150, ry + 8, 74, 26, "Remove", 0)) {
                 memmove(&lib[i], &lib[i + 1], sizeof(LibEntry) * (nlib - i - 1));
@@ -2138,9 +2282,10 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
         if (k == prKeyPrev) kc = CC(ch->color);
         else if (hv) kc = is_black(k) ? RGB(60, 64, 72) : RGB(200, 205, 215);
         fill(X + 4, y, keyW - 4, keyH - 1, kc);
-        if (k % 12 == 0) {
-            char nb[8]; snprintf(nb, sizeof(nb), "C%d", k / 12);
-            text(X + keyW - 26, y, nb, RGB(60, 64, 72), fSmall);
+        {
+            char nb[8]; snprintf(nb, sizeof(nb), "%s%d", NOTE_NAMES[k % 12], k / 12);
+            COLORREF tc = is_black(k) ? RGB(170, 176, 188) : (k % 12 == 0 ? RGB(20, 22, 28) : RGB(90, 96, 108));
+            text(X + keyW - 6 - textw(nb, fSmall), y, nb, tc, k % 12 == 0 ? fBold : fSmall);
         }
         if (hv && in.lp && !consumed) { consumed = 1; prKeyPrev = k; preview_hold(selch, k, 100); active = 60; }
     }
@@ -2328,7 +2473,7 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
         ax += w + 6;
     }
 
-    int headW = 196, kbW = 30, rulerH = 20;
+    int headW = 196, kbW = 38, rulerH = 20;
     int gx = X + headW + kbW + 6, gy = Y + 68 + rulerH, gw = X + Wd - 6 - gx, gh = Y + Hd - 6 - gy;
     float ppt = prZoom / TPS;
 
@@ -2336,7 +2481,8 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
     for (int c = 0; c < P.nch; c++) {
         if (P.ch[c].spare[0] < 0.5f) continue;
         int lo, hi; lane_range(&P.ch[c], &lo, &hi);
-        int rows = hi - lo + 1, kh = 10;
+        int rows = hi - lo + 1, kh = 13;
+        if (kh < 13) kh = 13;
         if (rows * kh < 64) kh = (64 + rows - 1) / rows;
         total += rows * kh + 8; nl++;
     }
@@ -2379,7 +2525,8 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
         Channel *ch = &P.ch[c];
         if (ch->spare[0] < 0.5f) continue;
         int lo, hi; lane_range(ch, &lo, &hi);
-        int rows = hi - lo + 1, kh = 10;
+        int rows = hi - lo + 1, kh = 13;
+        if (kh < 13) kh = 13;
         if (rows * kh < 64) kh = (64 + rows - 1) / rows;
         int lh = rows * kh;
         int ly = gy + acc - pxScrollY;
@@ -2425,6 +2572,11 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
             COLORREF kc = is_black(k) ? RGB(30, 32, 36) : RGB(225, 228, 234);
             if (hv) kc = cc;
             fill(kx, y, kbW, kh - 1, kc);
+            if (kh >= 11) {
+                char nb[8]; snprintf(nb, sizeof(nb), "%s%d", NOTE_NAMES[k % 12], k / 12);
+                COLORREF tc = hv ? C_WHITE : is_black(k) ? RGB(170, 176, 188) : RGB(60, 66, 78);
+                text(kx + kbW - 3 - textw(nb, fSmall), y + (kh - 15) / 2, nb, tc, fSmall);
+            }
             if (hv && in.lp && !consumed && y >= gy) { consumed = 1; preview(c, k, 100); }
         }
 
@@ -3134,6 +3286,10 @@ static void handle_keys(void) {
             if (in.kp['V']) sel_paste();
             if (in.kp['A']) { begin_edit(); gestureUndo = 0; sel_all(); }
             if (in.kp['L']) lib_save_notes();
+        }
+        if (view == 0 || view == 2) {
+            if (in.kp['C']) pat_copy();
+            if (in.kp['V']) pat_paste_clip(pclip, 0);
         }
         if (view == 6 && in.kp['A'] && neSlot >= 0) { selA = 0; selB = scache[neSlot].frames; }
         return;
