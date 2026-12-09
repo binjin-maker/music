@@ -409,6 +409,7 @@ static void new_project(void) {
 }
 
 static void ne_open(int slot, int a, int b);
+static void lane_fit(int c);
 static void import_midi(const wchar_t *path);
 typedef struct PatClipS PatClip;
 static PatClip *pclip;
@@ -1577,29 +1578,45 @@ static void sel_copy(int cut) {
     }
     char b[64]; snprintf(b, sizeof(b), "%s %d note%s", cut ? "Cut" : "Copied", cbN, cbN == 1 ? "" : "s"); setToast(b);
 }
+static int pcSet = 0, pcCh = -1, pcPat = -1;
+static uint32_t pcTick = 0;
+static int boxCh = -1, boxSX = 0, boxSY = 0;
+
 static void sel_paste(void) {
     if (!cbN) { setToast("Clipboard is empty"); return; }
     if (view != 1 && view != 4) { setToast("Paste in the Piano Roll or Pixie"); return; }
     push_undo();
     sel_clear();
-    int plen = P.pat[curpat].bars * TPB;
+    int single = 1;
+    for (int i = 1; i < cbN; i++) if (cbuf[i].ch != cbuf[0].ch) single = 0;
+    int useSpot = pcSet && pcPat == curpat && pcCh >= 0 && pcCh < P.nch;
     uint32_t off = cbMin;
-    if (cbPat == curpat) { uint32_t span = cbSpan < 1 ? 1 : cbSpan; off = cbMin + ((span + 15) / 16) * 16; }
+    if (useSpot) off = pcTick;
+    else if (cbPat == curpat) { uint32_t span = cbSpan < 1 ? 1 : cbSpan; off = cbMin + ((span + 15) / 16) * 16; }
+    uint32_t maxEnd = 0;
+    for (int i = 0; i < cbN; i++) { uint32_t e = off + cbuf[i].start + cbuf[i].len; if (e > maxEnd) maxEnd = e; }
+    int needBars = (int)((maxEnd + TPB - 1) / TPB);
+    if (needBars > P.pat[curpat].bars) P.pat[curpat].bars = needBars > MAXBARS ? MAXBARS : needBars;
+    int plen = P.pat[curpat].bars * TPB;
     int placed = 0, skipped = 0;
     for (int i = 0; i < cbN; i++) {
-        int c = (view == 1 || cbuf[i].ch >= P.nch) ? selch : cbuf[i].ch;
+        int c;
+        if (view == 1) c = selch;
+        else if (useSpot && single) c = pcCh;
+        else c = cbuf[i].ch < P.nch ? cbuf[i].ch : (useSpot ? pcCh : selch);
         uint32_t st = off + cbuf[i].start;
         if (st >= (uint32_t)plen) { skipped++; continue; }
         int idx = note_insert(&P, curpat, c, st, cbuf[i].len, cbuf[i].key, cbuf[i].vel);
         if (idx < 0) { skipped++; continue; }
         PN(curpat, c)[idx].pad0 = 1;
-        if (view == 4) P.ch[c].spare[0] = 1;
+        if (view == 4) { P.ch[c].spare[0] = 1; lane_fit(c); }
         placed++;
     }
     cbMin = off; cbPat = curpat;
-    char b[80];
-    if (skipped) snprintf(b, sizeof(b), "Pasted %d (%d past the pattern end - make it longer)", placed, skipped);
-    else snprintf(b, sizeof(b), "Pasted %d note%s", placed, placed == 1 ? "" : "s");
+    if (useSpot) { uint32_t span = cbSpan < 1 ? 1 : cbSpan; pcTick = off + ((span + 15) / 16) * 16; }
+    char b[96];
+    if (skipped) snprintf(b, sizeof(b), "Pasted %d (%d didn't fit)", placed, skipped);
+    else snprintf(b, sizeof(b), useSpot ? "Pasted %d note%s at the paste spot" : "Pasted %d note%s", placed, placed == 1 ? "" : "s");
     setToast(b);
 }
 static void sel_delete(void) {
@@ -2246,6 +2263,11 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
             text(nx + 4, ny, nb, RGB(15, 18, 22), fSmall);
         }
     }
+    if (pcSet && pcPat == curpat && pcCh == selch) {
+        int mx2 = gx + (int)(pcTick * ppt) - prScrollX;
+        fill(mx2 - 1, gy, 3, gh, C_HOT);
+        tri(mx2 - 6, gy, mx2 + 6, gy, mx2, gy + 8, C_HOT);
+    }
     if (!songmode) {
         int px = gx + (int)(uiTick * ppt) - prScrollX;
         line(px, gy, px, gy + gh, C_WARN);
@@ -2310,12 +2332,12 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
             if (in.mx >= nx && in.mx < nx + nw && in.my >= ny && in.my < ny + keyH) { found = i; edge = in.mx > nx + nw - 7; break; }
         }
         if (found >= 0) SetCursor(LoadCursor(NULL, edge ? IDC_SIZEWE : IDC_SIZEALL));
-        snprintf(status, sizeof(status), "%s%d   Left: draw / move   Edge or double-click: stretch   Right: delete   Shift+drag: select   Ctrl+C/V: copy/paste   Middle: pan",
+        snprintf(status, sizeof(status), "%s%d   Left: draw / move   Edge or double-click: stretch   Right: delete   Shift+drag: select   Shift+click: paste spot   Ctrl+C/V: copy/paste   Middle: pan",
                  NOTE_NAMES[mk % 12], mk / 12);
         if (in.lp && shift()) {
             consumed = 1;
             if (found >= 0) { begin_edit(); NS[found].pad0 ^= 1; active = 65; }
-            else { active = 66; boxX0 = in.mx + prScrollX; boxY0 = in.my - gy + (127 - prTop) * keyH; }
+            else { active = 66; boxX0 = in.mx + prScrollX; boxY0 = in.my - gy + (127 - prTop) * keyH; boxSX = in.mx; boxSY = in.my; }
         } else if (in.lp && found >= 0 && NS[found].pad0 && sel_count() > 1) {
             consumed = 1;
             begin_edit();
@@ -2352,7 +2374,11 @@ static void view_piano(int X, int Y, int Wd, int Hd) {
         clip(gx, gy, gw, gh);
         draw_box(bx, by, in.mx, in.my);
         unclip();
-        if (!in.l) {
+        if (!in.l && abs(in.mx - boxSX) < 5 && abs(in.my - boxSY) < 5) {
+            double t = boxX0 / ppt;
+            pcTick = (uint32_t)(floor(t / snapT) * snapT); pcCh = selch; pcPat = curpat; pcSet = 1;
+            setToast("Paste spot set - Ctrl+V pastes here (Esc clears)");
+        } else if (!in.l) {
             begin_edit();
             for (int i = 0; i < NC; i++) {
                 Note *n = &NS[i];
@@ -2609,6 +2635,11 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
             if (n->pad0) col = mixc(col, C_WHITE, 0.45f);
             rrect(nx, ny, nw, kh, 3, col, (n->pad0 || (pxCh == c && pxNote == i && pxMode)) ? C_WHITE : mixc(col, C_BG, 0.5f));
         }
+        if (pcSet && pcPat == curpat && pcCh == c) {
+            int mx2 = gx + (int)(pcTick * ppt) - prScrollX;
+            fill(mx2 - 1, ly, 3, lh, C_HOT);
+            tri(mx2 - 6, ly, mx2 + 6, ly, mx2, ly + 8, C_HOT);
+        }
         if (!songmode) { int phx = gx + (int)(uiTick * ppt) - prScrollX; line(phx, ly, phx, ly + lh, C_WARN); }
         clip(X + 1, gy, Wd - 2, gh);
         char mk[24];
@@ -2665,12 +2696,12 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
                 if (in.mx >= nx && in.mx < nx + nw) { found = i; edge = in.mx > nx + nw - 7; break; }
             }
             if (found >= 0) SetCursor(LoadCursor(NULL, edge ? IDC_SIZEWE : IDC_SIZEALL));
-            snprintf(status, sizeof(status), "%s  %s%d   Left: draw / move   Edge or double-click: stretch   Right: delete   Shift+drag: select   Ctrl+C/V: copy/paste   Middle: pan",
+            snprintf(status, sizeof(status), "%s  %s%d   Left: draw / move   Edge or double-click: stretch   Right: delete   Shift+drag: select   Shift+click: paste spot   Ctrl+C/V: copy/paste   Middle: pan",
                      P.ch[c].name, NOTE_NAMES[mk % 12], mk / 12);
             if (in.lp && shift()) {
                 consumed = 1;
                 if (found >= 0) { begin_edit(); ns[found].pad0 ^= 1; active = 85; }
-                else { active = 83; boxX0 = in.mx + prScrollX; boxY0 = in.my + pxScrollY; }
+                else { active = 83; boxX0 = in.mx + prScrollX; boxY0 = in.my + pxScrollY; boxCh = c; boxSX = in.mx; boxSY = in.my; }
             } else if (in.lp && found >= 0 && ns[found].pad0 && sel_count() > 1) {
                 consumed = 1; begin_edit(); selch = c;
                 grp_capture(c, found);
@@ -2715,7 +2746,11 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
         clip(gx, gy, gw, gh);
         draw_box(bx, by, in.mx, in.my);
         unclip();
-        if (!in.l) {
+        if (!in.l && abs(in.mx - boxSX) < 5 && abs(in.my - boxSY) < 5 && boxCh >= 0) {
+            double t = boxX0 / ppt;
+            pcTick = (uint32_t)(floor(t / snapT) * snapT); pcCh = boxCh; pcPat = curpat; pcSet = 1;
+            setToast("Paste spot set - Ctrl+V pastes here (Esc clears)");
+        } else if (!in.l) {
             begin_edit();
             for (int c = 0; c < P.nch; c++) {
                 if (laneY[c] < -50000) continue;
@@ -3405,7 +3440,7 @@ static void handle_keys(void) {
         return;
     }
     if ((view == 1 || view == 4) && in.kp[VK_DELETE]) sel_delete();
-    if ((view == 1 || view == 4) && in.kp[VK_ESCAPE]) sel_clear();
+    if ((view == 1 || view == 4) && in.kp[VK_ESCAPE]) { sel_clear(); pcSet = 0; }
     if (view == 2 && in.kp['K']) {
         int did = 0;
         push_undo();

@@ -82,6 +82,7 @@ Synths: Bass, Lead, Pad, Pluck, Keys, Supersaw, Sub, Goat Pluck (bouncy square p
 - **Shift+drag** on empty space: box-select (adds to the selection). **Shift+click** a note: toggle it.
 - **Drag a selected note:** moves the whole group together, keeping the spacing.
 - **Drag a selected note's right edge** (or double-click and drag): every selected note gets longer or shorter by the same amount, and their start spacing doesn't change.
+- **Shift+click an empty square**: set the **paste spot** (pink marker). Ctrl+V pastes there, on that sound's lane, keeping the original pitches. The spot moves forward after each paste so you can chain them, the pattern grows if needed, and Esc clears it.
 - **Ctrl+C / Ctrl+X / Ctrl+V**: copy / cut / paste. Pasting into the same pattern drops the notes right after the copied block (paste again to keep going). In the Piano Roll it pastes onto the current sound; in Pixie each note goes back to its own sound.
 - **Ctrl+A**: select all. **Delete**: delete the selection. **Esc**: deselect.
 - Clicking empty space without Shift deselects.
