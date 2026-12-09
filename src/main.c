@@ -20,6 +20,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <stdarg.h>
 #include "engine.h"
 #include "build.h"
 #include "midi.h"
@@ -1186,6 +1187,19 @@ static int download_build(const char *ref) {
     return ok;
 }
 
+static void upd_log(const char *fmt, ...) {
+    wchar_t p[MAX_PATH];
+    swprintf(p, MAX_PATH, L"%ls\\update.log", dataDir);
+    FILE *f = _wfopen(p, L"ab");
+    if (!f) return;
+    SYSTEMTIME t; GetLocalTime(&t);
+    fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d [build %d] ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, BUILD_ID);
+    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+static volatile int readyBuild = 0;
+
 static DWORD WINAPI upd_thread(LPVOID arg) {
     (void)arg;
     char etag[160] = "";
@@ -1194,40 +1208,60 @@ static DWORD WINAPI upd_thread(LPVOID arg) {
         snprintf(hdrs, sizeof(hdrs), "Accept: application/vnd.github.sha\r\nUser-Agent: Pulse-Updater\r\n%s%s%s",
                  etag[0] ? "If-None-Match: " : "", etag, etag[0] ? "\r\n" : "");
         char newTag[160] = "";
+        int want = readyBuild > BUILD_ID ? readyBuild : BUILD_ID;
         if (http_get("api.github.com", "/repos/" REPO "/commits/" BRANCH, hdrs, &buf, &len, &st, newTag, sizeof(newTag))) {
             if (st == 200 && len >= 40) {
                 char sha[41]; memcpy(sha, buf, 40); sha[40] = 0;
                 if (newTag[0]) strcpy(etag, newTag);
                 int b = try_build_at(sha);
                 if (b > 0) updLatest = b;
-                if (b > BUILD_ID) { if (download_build(sha)) { free(buf); return 0; } }
-                else if (b > 0) updState = 1;
+                if (b > want) {
+                    upd_log("found build %d at %s, downloading", b, sha);
+                    if (download_build(sha)) { readyBuild = b; upd_log("build %d downloaded", b); }
+                    else { upd_log("download of build %d failed", b); if (readyBuild) updState = 3; }
+                } else if (b > 0 && !readyBuild) updState = 1;
             } else if (st == 304) {
-                if (updState == 0 || updState == 4) updState = 1;
+                if (!readyBuild && (updState == 0 || updState == 4)) updState = 1;
             } else {
+                upd_log("api status %d, falling back to raw", st);
                 int b = try_build_at(BRANCH);
                 if (b > 0) updLatest = b;
-                if (b > BUILD_ID) { if (download_build(BRANCH)) { free(buf); return 0; } }
-                else if (b > 0) updState = 1;
-                else updState = 4;
+                if (b > want) { if (download_build(BRANCH)) readyBuild = b; else if (readyBuild) updState = 3; }
+                else if (b > 0 && !readyBuild) updState = 1;
+                else if (b <= 0 && !readyBuild) updState = 4;
             }
             free(buf);
-        } else updState = 4;
+        } else if (!readyBuild) updState = 4;
         for (int i = 0; i < POLL_MS / 100 && running; i++) Sleep(100);
     }
     return 0;
 }
 
+static int launch_helper(int relaunch) {
+    wchar_t tmpDir[MAX_PATH], helper[MAX_PATH], cmd[MAX_PATH * 3 + 64];
+    GetTempPathW(MAX_PATH, tmpDir);
+    swprintf(helper, MAX_PATH, L"%lsPulseUpdater_%lu.exe", tmpDir, (unsigned long)GetCurrentProcessId());
+    if (!CopyFileW(newPath, helper, FALSE)) { upd_log("copy helper failed err %lu", GetLastError()); return 0; }
+    swprintf(cmd, MAX_PATH * 3 + 64, L"\"%ls\" --apply-update %lu \"%ls\" \"%ls\" %d", helper, (unsigned long)GetCurrentProcessId(), exePath, newPath, relaunch);
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(helper, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { upd_log("start helper failed err %lu", GetLastError()); return 0; }
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    upd_log("helper started (relaunch=%d)", relaunch);
+    return 1;
+}
+
 static int swap_in_update(void) {
     DeleteFileW(oldPath);
-    if (!MoveFileExW(exePath, oldPath, MOVEFILE_REPLACE_EXISTING)) return 0;
-    if (!MoveFileExW(newPath, exePath, MOVEFILE_REPLACE_EXISTING)) { MoveFileExW(oldPath, exePath, 0); return 0; }
+    if (!MoveFileExW(exePath, oldPath, MOVEFILE_REPLACE_EXISTING)) { upd_log("rename running exe failed err %lu", GetLastError()); return 0; }
+    if (!MoveFileExW(newPath, exePath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) { upd_log("move new exe failed err %lu", GetLastError()); MoveFileExW(oldPath, exePath, 0); return 0; }
     return 1;
 }
 
 static void apply_update_and_restart(void) {
     autosave();
-    if (!swap_in_update()) { setToast("Update failed to install - will retry next launch"); updState = 4; return; }
+    if (launch_helper(1)) { running = 0; noFinalSave = 1; updState = 5; return; }
+    if (!swap_in_update()) { setToast("Update couldn't install - details in %APPDATA%\\Pulse\\update.log"); return; }
     STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi;
     wchar_t cmd[MAX_PATH + 16];
@@ -1238,6 +1272,36 @@ static void apply_update_and_restart(void) {
     running = 0;
     noFinalSave = 1;
     updState = 5;
+}
+
+static int run_apply_helper(void) {
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv || argc < 6 || wcscmp(argv[1], L"--apply-update")) return 0;
+    DWORD pid = (DWORD)wcstoul(argv[2], NULL, 10);
+    const wchar_t *target = argv[3], *src = argv[4];
+    int relaunch = _wtoi(argv[5]);
+    HANDLE ph = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (ph) { WaitForSingleObject(ph, 20000); CloseHandle(ph); }
+    int ok = 0;
+    for (int i = 0; i < 60 && !ok; i++) {
+        if (MoveFileExW(src, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)) ok = 1;
+        else if (CopyFileW(src, target, FALSE)) { ok = 1; DeleteFileW(src); }
+        else Sleep(500);
+    }
+    if (relaunch) {
+        STARTUPINFOW si = {sizeof(si)};
+        PROCESS_INFORMATION pi;
+        wchar_t cmd[MAX_PATH + 16];
+        swprintf(cmd, MAX_PATH + 16, L"\"%ls\"", target);
+        if (CreateProcessW(target, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+    }
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    MoveFileExW(self, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+    LocalFree(argv);
+    ExitProcess(ok ? 0 : 1);
+    return 1;
 }
 
 // ---------- audio ----------
@@ -3470,7 +3534,7 @@ static void header(void) {
     case 0: snprintf(ub, sizeof(ub), "Build %d - checking for updates...", BUILD_ID); break;
     case 1: snprintf(ub, sizeof(ub), "Build %d - up to date", BUILD_ID); uc = C_OK; break;
     case 2: snprintf(ub, sizeof(ub), "Downloading build %d...", updLatest); uc = C_WARN; break;
-    case 3: snprintf(ub, sizeof(ub), "Build %d ready - click to restart", updLatest); uc = C_WARN; break;
+    case 3: snprintf(ub, sizeof(ub), "Build %d ready - click to restart", readyBuild ? readyBuild : updLatest); uc = C_WARN; break;
     default: snprintf(ub, sizeof(ub), "Build %d - offline", BUILD_ID); break;
     }
     int uw = textw(ub, fNorm) + 24;
@@ -3822,6 +3886,7 @@ static void update_title(void) {
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, LPWSTR cmdline, int show) {
     (void)prev; (void)cmdline;
+    if (wcsstr(GetCommandLineW(), L"--apply-update")) { run_apply_helper(); return 0; }
     startTime = GetTickCount();
     timeBeginPeriod(1);
     GetModuleFileNameW(NULL, exePath, MAX_PATH);
@@ -3906,7 +3971,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, LPWSTR cmdline, int show) {
         if (el < 15) Sleep(15 - el);
     }
     if (!noFinalSave) { autosave(); if (backupDirty) backup_now(); }
-    if (updState == 3) swap_in_update();
+    if (updState == 3 && !launch_helper(0)) swap_in_update();
     WaitForSingleObject(audioThread, 500);
     DestroyWindow(hwnd);
     timeEndPeriod(1);
