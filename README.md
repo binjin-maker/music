@@ -58,7 +58,7 @@ Everything you import is saved to the **Library** automatically and stays there 
 ## Instruments
 
 Drums: Kick, Snare, Clap, Hat, Open Hat (choked by Hat), Tom, 808.
-Synths: Bass, Lead, Pad, Pluck, Keys, Supersaw, Sub. The subtractive synth has saw/square/tri/sine/noise waves, up to 3 unison voices, a sub osc, a resonant filter with its own envelope, and ADSR.
+Synths: Bass, Lead, Pad, Pluck, Keys, Supersaw, Sub, Goat Pluck (bouncy square pluck with a pitch blip). The subtractive synth has saw/square/tri/sine/noise waves, up to 3 unison voices, a sub osc, a resonant filter with its own envelope, ADSR, and **Blip** (a quick pitch drop at the start of each note that gives plucks their bounce).
 
 ## Selecting notes (Piano Roll + Pixie)
 

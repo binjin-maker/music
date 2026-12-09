@@ -1215,13 +1215,14 @@ static void inst_panel(int X, int Y, int Wd, int Hd) {
             if (button(X + 222 + (u - 1) * 30, y, 26, 24, ub, c->unison == u)) { begin_edit(); c->unison = u; }
         }
         y += 34;
-        int kx = X + 36, sp = (Wd - 48) / 6;
-        knob(2001, kx, y + 18, 16, &c->detune, 0, 1, 0.1f, "Detune", "Unison detune");
-        knob(2002, kx + sp, y + 18, 16, &c->sub, 0, 1, 0, "Sub", "Sub oscillator (one octave down)");
-        knob(2003, kx + sp * 2, y + 18, 16, &c->cutoff, 0, 1, 0.75f, "Cutoff", "Filter cutoff");
-        knob(2004, kx + sp * 3, y + 18, 16, &c->reso, 0, 0.98f, 0.2f, "Reso", "Filter resonance");
-        knob(2005, kx + sp * 4, y + 18, 16, &c->envamt, 0, 1, 0.3f, "Env", "Filter envelope amount");
-        knob(2006, kx + sp * 5, y + 18, 16, &c->fdecay, 0.01f, 2, 0.3f, "F.Dec", "Filter envelope decay");
+        int kx = X + 30, sp = (Wd - 44) / 7;
+        knob(2001, kx, y + 18, 15, &c->detune, 0, 1, 0.1f, "Detune", "Unison detune");
+        knob(2002, kx + sp, y + 18, 15, &c->sub, 0, 1, 0, "Sub", "Sub oscillator (one octave down)");
+        knob(2003, kx + sp * 2, y + 18, 15, &c->cutoff, 0, 1, 0.75f, "Cutoff", "Filter cutoff");
+        knob(2004, kx + sp * 3, y + 18, 15, &c->reso, 0, 0.98f, 0.2f, "Reso", "Filter resonance");
+        knob(2005, kx + sp * 4, y + 18, 15, &c->envamt, 0, 1, 0.3f, "Env", "Filter envelope amount");
+        knob(2006, kx + sp * 5, y + 18, 15, &c->fdecay, 0.01f, 2, 0.3f, "F.Dec", "Filter envelope decay");
+        knob(2015, kx + sp * 6, y + 18, 15, &c->spare[6], 0, 1, 0, "Blip", "Pitch blip - quick pitch drop at the start of each note (the pluck 'boing')");
         y += 58;
         text(X + 14, y, "ENVELOPE", C_DIM, fSmall);
         y += 16;

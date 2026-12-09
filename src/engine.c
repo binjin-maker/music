@@ -12,7 +12,7 @@ const PresetInfo PRESETS[] = {
     {"Kick", IT_KICK}, {"Snare", IT_SNARE}, {"Clap", IT_CLAP}, {"Hat", IT_HAT},
     {"Open Hat", IT_OHAT}, {"Tom", IT_TOM}, {"808", IT_808}, {"Bass", IT_SYNTH},
     {"Lead", IT_SYNTH}, {"Pad", IT_SYNTH}, {"Pluck", IT_SYNTH}, {"Keys", IT_SYNTH},
-    {"Supersaw", IT_SYNTH}, {"Sub", IT_SYNTH},
+    {"Supersaw", IT_SYNTH}, {"Sub", IT_SYNTH}, {"Goat Pluck", IT_SYNTH},
 };
 const int NPRESETS = sizeof(PRESETS) / sizeof(PRESETS[0]);
 
@@ -95,6 +95,10 @@ void chan_preset(Channel *c, int pr) {
     case 11: c->wave = W_TRI; c->sub = 0.3f; c->a = 0.003f; c->d = 0.8f; c->s = 0.3f; c->r = 0.3f; c->cutoff = 0.8f; c->envamt = 0.2f; c->vol = 0.6f; break;
     case 12: c->wave = W_SAW; c->unison = 3; c->detune = 0.45f; c->cutoff = 0.85f; c->reso = 0.1f; c->envamt = 0.1f; c->s = 0.85f; c->r = 0.3f; c->vol = 0.45f; break;
     case 13: c->wave = W_SINE; c->oct = -1; c->a = 0.003f; c->s = 1.0f; c->r = 0.1f; c->cutoff = 1.0f; c->envamt = 0; c->vol = 0.8f; break;
+    case 14: c->wave = W_SQUARE; c->oct = 1; c->unison = 2; c->detune = 0.12f; c->sub = 0.25f;
+             c->a = 0.001f; c->d = 0.16f; c->s = 0.0f; c->r = 0.09f;
+             c->cutoff = 0.42f; c->reso = 0.5f; c->envamt = 0.85f; c->fdecay = 0.07f;
+             c->spare[6] = 0.5f; c->vol = 0.6f; break;
     }
 }
 
@@ -448,9 +452,10 @@ static float render_voice(Voice *v, Channel *c) {
         else if (v->stage == 3) { v->env *= env_coef(c->r + 0.005f); if (v->env < 0.0003f) { v->active = 0; return 0; } }
         int n = c->unison;
         float s = 0;
+        float blip = c->spare[6] > 0.001f ? powf(2.0f, c->spare[6] * 24.0f * expf(-t / 0.012f) / 12.0f) : 1.0f;
         for (int u = 0; u < n; u++) {
             float det = n == 1 ? 0 : (u - (n - 1) * 0.5f) * c->detune * 0.06f;
-            float f = v->freq * (1.0f + det);
+            float f = v->freq * (1.0f + det) * blip;
             float dt = f / SR;
             s += osc(c->wave, v->ph[u], dt, &v->seed);
             v->ph[u] += dt; if (v->ph[u] >= 1) v->ph[u] -= 1;
@@ -458,7 +463,7 @@ static float render_voice(Voice *v, Channel *c) {
         s /= sqrtf((float)n);
         if (c->sub > 0) {
             s += c->sub * sinf(2.0f * (float)M_PI * v->ph[3]);
-            v->ph[3] += v->freq * 0.5f / SR; if (v->ph[3] >= 1) v->ph[3] -= 1;
+            v->ph[3] += v->freq * blip * 0.5f / SR; if (v->ph[3] >= 1) v->ph[3] -= 1;
         }
         float fenv = expf(-t / (c->fdecay * 1.5f + 0.01f));
         float fc = 20.0f * powf(900.0f, c->cutoff) * powf(2.0f, c->envamt * fenv * 6.0f);
