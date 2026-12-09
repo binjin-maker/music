@@ -3159,7 +3159,8 @@ static void import_midi(const wchar_t *path) {
     WideCharToMultiByte(CP_UTF8, 0, base, -1, midiName, sizeof(midiName), NULL, NULL);
     midiName[23] = 0;
     char *dot = strrchr(midiName, '.'); if (dot) *dot = 0;
-    midiOpen = 1;
+    midiPend.bpm = midiPend.bpm;
+    midi_place(1);
 }
 
 static void midi_overlay(void) {
