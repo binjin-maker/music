@@ -1387,6 +1387,57 @@ static uint32_t stretchStart = 0;
 static const char *TYPE_NAMES[] = {"Synth", "Kick", "Snare", "Hat", "Open Hat", "Clap", "Tom", "808", "Sample"};
 static const char *WAVE_NAMES[] = {"Saw", "Square", "Tri", "Sine", "Noise"};
 
+
+static int is_preset_name(const char *n) {
+    for (int i = 0; i < NPRESETS; i++) if (!strcmp(n, PRESETS[i].name)) return 1;
+    return n[0] == 0;
+}
+static void apply_sound(int ci, int preset) {
+    Channel *c = &P.ch[ci];
+    float keep[3] = {c->spare[0], c->spare[1], c->spare[2]};
+    char nm[24]; snprintf(nm, 24, "%s", c->name);
+    int rename = is_preset_name(nm);
+    c->name[0] = 0;
+    chan_preset(c, preset);
+    if (!rename) snprintf(c->name, 24, "%s", nm);
+    c->spare[0] = keep[0]; c->spare[1] = keep[1]; c->spare[2] = keep[2];
+}
+static void apply_sample_sound(int ci, int slot) {
+    Channel *c = &P.ch[ci];
+    float keep[3] = {c->spare[0], c->spare[1], c->spare[2]};
+    char nm[24]; snprintf(nm, 24, "%s", c->name);
+    int rename = is_preset_name(nm);
+    c->type = IT_SAMPLE;
+    c->spare[3] = (float)(slot + 1);
+    c->spare[4] = P.smp[slot].frames > 2 * SR ? 1.0f : 0.0f;
+    c->spare[5] = 1;
+    c->tune = 0.5f;
+    if (rename) snprintf(c->name, 24, "%.23s", P.smp[slot].name);
+    else snprintf(c->name, 24, "%s", nm);
+    c->spare[0] = keep[0]; c->spare[1] = keep[1]; c->spare[2] = keep[2];
+}
+static void sound_menu(int ci) {
+    if (ci < 0 || ci >= P.nch) return;
+    HMENU m = CreatePopupMenu();
+    char title[64]; snprintf(title, sizeof(title), "Change sound of \"%s\" (keeps notes)", P.ch[ci].name);
+    AppendMenuA(m, MF_STRING | MF_GRAYED, 0, title);
+    AppendMenuA(m, MF_SEPARATOR, 0, NULL);
+    for (int i = 0; i < NPRESETS; i++) AppendMenuA(m, MF_STRING, 1 + i, PRESETS[i].name);
+    int anyS = 0;
+    for (int s2 = 0; s2 < MAXSMP; s2++) {
+        if (!P.smp[s2].file[0] || !scache[s2].data) continue;
+        if (!anyS) { AppendMenuA(m, MF_SEPARATOR, 0, NULL); anyS = 1; }
+        char b[64]; snprintf(b, sizeof(b), "Sample: %.40s", P.smp[s2].name);
+        AppendMenuA(m, MF_STRING, 1000 + s2, b);
+    }
+    POINT pt; GetCursorPos(&pt);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+    DestroyMenu(m);
+    memset(&in, 0, sizeof(in));
+    if (cmd >= 1 && cmd <= NPRESETS) { push_undo(); apply_sound(ci, cmd - 1); preview(ci, 60, 100); setToast("Sound changed - notes kept"); }
+    else if (cmd >= 1000 && cmd < 1000 + MAXSMP) { push_undo(); apply_sample_sound(ci, cmd - 1000); preview(ci, 60, 100); setToast("Sound changed - notes kept"); }
+}
+
 static void inst_panel(int X, int Y, int Wd, int Hd) {
     rrect(X, Y, Wd, Hd, 10, C_PANEL, C_LINE);
     if (P.nch == 0) { textc(X, Y, Wd, 40, "No channels", C_DIM, fNorm); return; }
@@ -1405,8 +1456,7 @@ static void inst_panel(int X, int Y, int Wd, int Hd) {
         int bx = X + 12 + (i % 3) * (bw + 4), by = y + (i / 3) * 26;
         if (button(bx, by, bw, 22, PRESETS[i].name, 0)) {
             begin_edit();
-            c->name[0] = 0;
-            chan_preset(c, i);
+            apply_sound(selch, i);
             preview(selch, 60, 100);
         }
     }
@@ -1599,7 +1649,8 @@ static void view_rack(int X, int Y, int Wd, int Hd) {
             if (in.dbl) view = 1;
             else preview(c, 60, 100);
         }
-        hint(x, y, 140, rowH, "Click: select + audition   Double-click: open piano roll");
+        if (nhv && in.rp && !consumed) { consumed = 1; selch = c; sound_menu(c); }
+        hint(x, y, 140, rowH, "Click: select + audition   Double-click: piano roll   Right-click: change sound (keeps notes)");
         if (is_complex(K, c)) {
             int ww = (int)(cw * steps);
             int hv = hit(sx, y, ww, rowH);
@@ -2811,10 +2862,11 @@ static void view_pixie(int X, int Y, int Wd, int Hd) {
         textl(X + 22, ly + 2, headW - 84, 20, ch->name, c == selch ? C_WHITE : C_TEXT, fBold);
 #define VIS(yy) ((yy) >= gy && (yy) + 18 <= gy + gh)
         if (VIS(ly + 2) && hit(X + 22, ly + 2, headW - 50, 20) && in.lp && !consumed) { consumed = 1; selch = c; if (in.dbl) view = 1; else preview(c, (lo + hi) / 2, 100); }
+        if (VIS(ly + 2) && hit(X + 8, ly, headW - 4, lh) && in.rp && !consumed) { consumed = 1; selch = c; sound_menu(c); }
         if (VIS(ly + 3) && button(X + headW - 26, ly + 3, 20, 18, "x", 0)) { begin_edit(); ch->spare[0] = 0; }
         if (VIS(ly + 3) && button(X + headW - 58, ly + 3, 30, 18, "Fit", 0)) { begin_edit(); lane_fit(c); }
         hint(X + headW - 58, ly + 3, 30, 18, "Fit the key range to this sound's notes");
-        hint(X + 22, ly + 2, headW - 84, 20, "Click: select + audition   Double-click: open in Piano Roll");
+        hint(X + 22, ly + 2, headW - 84, 20, "Click: select + audition   Double-click: Piano Roll   Right-click: change sound (keeps notes)");
         hint(X + headW - 26, ly + 3, 20, 18, "Remove lane");
         char kb[8];
         int ry = ly + 24;
